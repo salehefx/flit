@@ -1,0 +1,12 @@
+[package]
+name = "flit-scheduler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+flit-core.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+chrono-tz.workspace = true

@@ -1,0 +1,14 @@
+/target/
+**/*.flit.part
+*.pdb
+*.log
+.env
+.DS_Store
+Thumbs.db
+
+# Local runtime data, test dbs, extension dev keys
+*.db
+*.db-shm
+*.db-wal
+.flit-local/
+extension/keys/

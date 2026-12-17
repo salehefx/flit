@@ -20,6 +20,7 @@ fn usage() -> &'static str {
      USAGE:\n\
        flit-cli get <URL> [-o DIR] [--name NAME] [--connections N] [--limit BYTES_PER_SEC] [--db PATH]\n\
        flit-cli resume <DOWNLOAD_ID> [--connections N] [--limit BYTES_PER_SEC] [--db PATH]\n\
+       flit-cli list [--db PATH]\n\
        flit-cli probe <URL>\n"
 }
 
@@ -409,6 +410,56 @@ async fn cmd_resume(args: &[String]) -> Result<i32, String> {
     })
 }
 
+async fn cmd_list(args: &[String]) -> Result<i32, String> {
+    let mut db = paths::db_path();
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == "--db" {
+            db = PathBuf::from(take_value(args, &mut i, "--db")?);
+        } else if args[i] != "list" {
+            return Err(format!("unknown option: {}", args[i]));
+        }
+        i += 1;
+    }
+    let store =
+        Store::open(&db).map_err(|e| format!("could not open database {}: {e}", db.display()))?;
+    let downloads = store.list_downloads().map_err(|e| e.to_string())?;
+    if downloads.is_empty() {
+        println!("(no downloads)");
+        return Ok(0);
+    }
+    for d in downloads {
+        let segments = d
+            .resume
+            .as_ref()
+            .map(|r| {
+                r.segments
+                    .iter()
+                    .map(|s| format!("{}-{}:{}", s.start, s.end, s.durable))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        println!(
+            "{}  {:?} {}  {}\n  url: {}\n  dir: {}  conns: {:?}  size: {:?}  downloaded: {}\n  final: {:?}\n  error: {:?}\n  resume: {}\n  segments: [{}]",
+            d.id,
+            d.kind,
+            d.status,
+            d.filename,
+            d.url,
+            d.save_dir,
+            d.connections,
+            d.size,
+            d.downloaded,
+            d.final_path,
+            d.error,
+            if d.resume.is_some() { "yes" } else { "no" },
+            segments,
+        );
+    }
+    Ok(0)
+}
+
 async fn cmd_probe(args: &[String]) -> Result<i32, String> {
     let url = args
         .iter()
@@ -440,6 +491,7 @@ async fn main() {
     let outcome = match cmd.as_str() {
         "get" => cmd_get(rest).await,
         "resume" => cmd_resume(rest).await,
+        "list" => cmd_list(rest).await,
         "probe" => cmd_probe(rest).await,
         other => Err(format!("unknown command: {other}\n\n{}", usage())),
     };

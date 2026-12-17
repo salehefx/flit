@@ -529,6 +529,7 @@ struct Prepared {
     part_path: PathBuf,
 }
 
+#[allow(clippy::result_large_err)]
 async fn prepare_download(
     req: &HttpRequest,
     client: &Client,

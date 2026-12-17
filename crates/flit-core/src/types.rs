@@ -131,6 +131,10 @@ impl SegmentState {
         self.end.saturating_sub(self.start)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn is_complete(&self) -> bool {
         self.durable >= self.end
     }

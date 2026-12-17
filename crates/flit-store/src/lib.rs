@@ -567,9 +567,9 @@ fn map_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
     })
 }
 
-fn encode_start(
-    start: &ScheduleStart,
-) -> Result<(&'static str, Option<String>, String, Option<i64>), StoreError> {
+type EncodedStart = (&'static str, Option<String>, String, Option<i64>);
+
+fn encode_start(start: &ScheduleStart) -> Result<EncodedStart, StoreError> {
     match start {
         ScheduleStart::Once { date, time } => Ok((
             "once",

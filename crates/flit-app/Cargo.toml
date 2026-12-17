@@ -17,6 +17,7 @@ flit-torrent.workspace = true
 flit-platform.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+reqwest.workspace = true
 eframe.workspace = true
 egui_extras.workspace = true
 tray-icon.workspace = true

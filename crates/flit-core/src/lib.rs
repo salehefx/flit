@@ -4,7 +4,7 @@ pub mod paths;
 pub mod settings;
 pub mod types;
 
-pub use settings::Settings;
+pub use settings::{Settings, ThemePreference};
 pub use types::*;
 
 /// Current unix time in seconds.

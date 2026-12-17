@@ -1541,6 +1541,7 @@ dependencies = [
  "flit-store",
  "flit-torrent",
  "open",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1651,7 +1652,6 @@ dependencies = [
 name = "flit-torrent"
 version = "0.1.0"
 dependencies = [
- "flit-core",
  "librqbit",
  "serde",
  "serde_json",

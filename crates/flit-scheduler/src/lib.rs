@@ -373,7 +373,7 @@ impl ActionCountdown {
 
     /// Advance the countdown; returns true when it reaches zero and the action should run.
     pub fn tick(&mut self, elapsed: Duration) -> bool {
-        self.remaining = self.remaining - elapsed;
+        self.remaining -= elapsed;
         self.remaining <= Duration::zero()
     }
 }

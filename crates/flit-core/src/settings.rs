@@ -42,6 +42,8 @@ pub struct Settings {
     pub global_download_limit_bps: u64,
     /// Automatic browser download capture (stored here so the Settings UI can show it).
     pub browser_auto_capture: bool,
+    /// Chrome/Brave extension ID used when registering the native messaging host.
+    pub browser_extension_id: String,
 }
 
 impl Default for Settings {
@@ -61,6 +63,7 @@ impl Default for Settings {
             torrent_dht: true,
             global_download_limit_bps: 0,
             browser_auto_capture: true,
+            browser_extension_id: String::new(),
         }
     }
 }

@@ -1,41 +1,206 @@
 # Flit
 
-A light, fast, reliable download and torrent manager for Windows 10/11, written in pure Rust.
+A light, fast, reliable download and torrent manager for Windows 10/11, written in Rust.
 
-Flit downloads HTTP/HTTPS files with segmented, resumable transfers, supports magnet links and
-`.torrent` files through an embedded torrent engine, schedules queues while sitting in the tray,
-and pairs with a Chrome/Brave extension for automatic browser download handoff.
+Flit is a desktop download manager with an IDM-style workflow and a modern Windows 11 look:
+
+- Segmented, resumable HTTP/HTTPS downloads with crash-safe resume state
+- Global and per-download speed controls, retries, queue concurrency
+- Queues plus a scheduler that starts/stops queues on a weekly or one-time schedule
+- Tray-first operation: closing the window hides Flit to the notification area
+- BitTorrent support through an embedded `librqbit` engine (magnets and `.torrent` files)
+- **Add Links** picker for “Copy all links” → paste → tick episodes/files → download
+- Chrome/Brave extension for automatic browser download capture, right-click handoff, and
+  collecting all links on a page
 
 ## Status
 
-Under active development. See `docs/` and the project plan for the current milestone.
-
-## Layout
-
-| Crate | Purpose |
-|---|---|
-| `crates/flit-core` | Shared domain types, events and errors |
-| `crates/flit-http` | Segmented resumable HTTP engine, probe and speed limiter |
-| `crates/flit-store` | SQLite persistence and migrations |
-| `crates/flit-scheduler` | Queue scheduling rules and after-finish actions |
-| `crates/flit-torrent` | `librqbit` wrapper |
-| `crates/flit-platform` | Windows power and platform helpers |
-| `crates/flit-app` | egui/eframe desktop application (`flit.exe`) |
-| `crates/flit-cli` | Headless development CLI |
-| `crates/flit-testlab` | Fault-injecting HTTP test server |
-| `crates/flit-host` | Browser native-messaging host (`flit-host.exe`) |
-| `extension/` | Chromium MV3 extension for Chrome and Brave |
+v0.1 — usable personal-use build. See [Limitations](#limitations) below.
 
 ## Building
 
-Requires Windows with the Rust MSVC toolchain and Visual Studio Build Tools (Desktop development
-with C++ and a Windows SDK).
+Requirements:
+
+- Windows 10/11 x64
+- Rust MSVC toolchain (`rustup default stable-x86_64-pc-windows-msvc`)
+- Visual Studio Build Tools with **Desktop development with C++** and a Windows SDK
+- Git (only for development)
 
 ```powershell
+# Debug build (console window stays attached in debug builds; useful for logs)
 cargo build --workspace
-cargo test --workspace
+
+# Run Flit
 cargo run -p flit-app
+
+# Run all tests
+cargo test --workspace
+
+# Formatting / lint checks
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+A release build is produced with:
+
+```powershell
+cargo build --release -p flit-app -p flit-host
+```
+
+`flit.exe` and `flit-host.exe` must live in the same folder (Cargo puts both in
+`target\release` or `target\debug`).
+
+## Using Flit
+
+### Adding downloads
+
+- **+ Add URL** — one HTTP/HTTPS/magnet link. Choose a queue, and use *Download Now* or
+  *Download Later*.
+- **Add Links** — opens a picker that reads the clipboard once. Paste a list of links (for
+  example from a site's *Copy all links* button), click **Find Links**, let Flit check names
+  and sizes, then tick the files you want and click **Download Selected** or **Download Later**.
+  Checkboxes support Shift-click ranges, filtering by text/type, *Select all filtered* and
+  *Select none*. There is no background clipboard watcher.
+- **Add Torrent** — paste a magnet link, a `.torrent` URL, or a local `.torrent` path (or drop a
+  `.torrent` file onto the window), click **Fetch File List**, tick files, then download.
+- Command line / shortcuts: `flit.exe <URL|magnet|file.torrent>` hands the link to the running
+  instance (or starts Flit), and `flit.exe --tray` starts hidden in the notification area.
+
+### Download list
+
+- Toolbar: Add URL, Add Links, Add Torrent, Pause, Resume, Delete, Scheduler, Settings.
+- Sidebar: All / Unfinished / Finished / Downloads / Torrents and queues with running state.
+- Table: name, size, progress, speed, time left, status, queue.
+- Double-click a completed row to open it; double-click a running row for details. Right-click
+  for Details, Open file/folder, Pause/Resume, Copy source URL, Remove, or Delete with file.
+- Details show HTTP connection/segment progress and torrent state (ratio, uploaded bytes,
+  selected files), plus a per-download speed limit in KB/s (0 = unlimited).
+- Closing the window hides to the tray while Flit keeps running. Choose **Exit** from the tray
+  (or use the window close only when close-to-tray is disabled) to actually quit. The tray menu
+  has Open Flit, Pause all, Resume all, and Exit.
+
+### Scheduler
+
+Open **Scheduler** from the toolbar. Left side: queues (create, delete, start now/stop, max active
+downloads). Right side: **Schedule** and **Files in queue**.
+
+- Pick **Once** (date + time) or **Weekly** (days + time), optional **Stop at**, retries per file,
+  and an action when finished: Do nothing, Exit Flit, Sleep, or Shut down.
+- A schedule must be enabled and Flit must be running (it may be hidden in the tray).
+- Weekly schedules with a stop time define an active window; windows may cross midnight. A
+  weekly schedule without a stop time simply starts the queue at its time. One-time starts that
+  pass while Flit is not running are marked missed in the Scheduler.
+- When a scheduled queue finishes, if every item completed, Flit shows a cancelable 30-second
+  countdown before Exit/Sleep/Shut down. If any item failed or was paused, the power action is
+  skipped to keep the PC on.
+- v0.1 does **not** wake a sleeping PC and does not register Windows Task Scheduler tasks.
+
+### Torrents
+
+- Magnet links and `.torrent` files are downloaded with an embedded `librqbit` engine.
+- **Stop seeding when complete** is the default. In Settings you can enable seeding with a share
+  ratio limit and/or a time limit. A completed torrent frees its queue slot; seeding (if enabled)
+  continues independently, and a scheduled shutdown/sleep/exit will stop seeding.
+- Duplicate torrents are detected by info hash; adding one that is already in the list fails the
+  duplicate row with a clear message instead of creating two copies.
+- Runtime per-torrent rate limits are not exposed in the UI yet; global HTTP download limits and
+  per-HTTP-download limits are supported.
+
+### Browser integration (Chrome / Brave)
+
+The extension lives in `extension/` and needs no build step. See
+[`extension/README.md`](extension/README.md) for the full details.
+
+Quick setup:
+
+1. Build the workspace so `flit-host.exe` exists next to `flit.exe`.
+2. In Chrome (`chrome://extensions`) or Brave (`brave://extensions`), enable **Developer mode**,
+   click **Load unpacked**, and select the `extension` folder.
+3. Copy the 32-character extension ID shown on the card.
+4. Start Flit → **Settings** → paste the ID under **Browser integration** → click
+   **Register browser host**.
+5. Reload the extension if needed and restart the browser once.
+
+What the extension does:
+
+- **Automatic download capture** (default on, toggle in the extension popup): HTTP(S) downloads
+  are handed to Flit and cancelled in the browser only after Flit accepts the handoff. If Flit
+  is not running, the browser keeps the download.
+- **Right-click → Download with Flit** on links and media.
+- **Send page links to Flit** from the page context menu or popup: collects links on the page
+  and opens Flit's **Add Links** picker filled in with those links.
+- Unsupported downloads (`blob:`, `data:`, DRM-protected streams, etc.) stay in the browser.
+- Cookies and Referer are passed transiently so login-protected links can be captured. They are
+  never written to logs or the database.
+
+If you prefer not to use the extension, copying links into **Add Links** from the clipboard works
+without it.
+
+## Data locations
+
+| Item | Location |
+|---|---|
+| Database | `%LOCALAPPDATA%\Flit\flit.db` |
+| Settings | `%LOCALAPPDATA%\Flit\config.toml` |
+| Logs | `%LOCALAPPDATA%\Flit\logs\flit.<date>.log` |
+| Torrent engine data / saved `.torrent` inputs | `%LOCALAPPDATA%\Flit\torrents\` |
+| Local IPC token | `%LOCALAPPDATA%\Flit\ipc.token` (regenerated each run) |
+| Default download folder | `%USERPROFILE%\Downloads` (editable in Settings / add dialogs) |
+
+Settings changed in the UI are saved to `config.toml`. Proxy authentication, per-site logins and
+full browser profiles are not implemented in v0.1.
+
+## Development layout
+
+| Crate | Purpose |
+|---|---|
+| `crates/flit-core` | Shared domain types, settings, paths |
+| `crates/flit-http` | Probe, segmented resumable HTTP engine, rate limiter, checkpointing |
+| `crates/flit-store` | SQLite schema, migrations, CRUD |
+| `crates/flit-scheduler` | Pure schedule rules (windows, DST, missed runs), countdown policy |
+| `crates/flit-torrent` | `librqbit` wrapper: preview, add, pause/resume, files, delete, snapshots |
+| `crates/flit-platform` | Windows sleep/shutdown and startup registration |
+| `crates/flit-app` | Background `AppService`, local IPC, egui desktop UI (`flit.exe`) |
+| `crates/flit-cli` | Headless development CLI (`get`, `resume`, `list`, `probe`) |
+| `crates/flit-testlab` | Fault-injecting HTTP test server and manual test fixture |
+| `crates/flit-host` | Browser native-messaging host (`flit-host.exe`) |
+| `extension/` | Chromium MV3 extension for Chrome and Brave |
+
+### Debug helpers
+
+```powershell
+# Start a local fault-injectable HTTP file server (prints its URL)
+cargo run -p flit-testlab -- 33554432
+
+# Add the printed URL to Flit from another terminal, or use the CLI:
+cargo run -p flit-cli -- get "http://127.0.0.1:<port>/file?filename=sample.bin" -o .
+cargo run -p flit-cli -- list --db "$env:LOCALAPPDATA\Flit\flit.db"
+cargo run -p flit-cli -- resume <download-id>
+```
+
+The HTTP engine is tested for multi-segment downloads, fallback for servers without range
+support, chunked unknown-length streams, redirects, truncated ranges, pause/resume, validator
+changes, crash recovery via a killed CLI process, rate limiting and filename/path safety. The
+scheduler is tested for active windows, cross-midnight runs, DST gaps/repeated hours, missed
+one-time runs and countdown policy.
+
+## Limitations (v0.1)
+
+- Windows 10/11 only. No Linux/macOS build.
+- No wake-from-sleep or Windows Task Scheduler registration; schedules run while Flit is open or
+  in the tray.
+- Chrome/Brave extension is loaded unpacked; not published to browser stores. `<all_urls>` host
+  permission is used for cookie access across CDNs in this personal-use build.
+- Firefox extension is not included.
+- No FTP/SFTP, video-site extraction, link grabber, Metalink, remote control or aria2 RPC.
+- Browser handoff with cookies/Referer works for the current run; after restarting Flit, a paused
+  browser-protected download may need to be re-handed from the browser if the site rejects
+  cookie-less requests.
+- Seeding is off by default; per-torrent runtime speed limits are not in the UI yet.
+- The installer, auto-update and code signing are not built yet. Debug builds keep a console
+  window open; release builds hide it.
+- Windows 10 is supported by the code paths used but was not separately tested on a Windows 10
+  machine during development.
 
 ## License
 

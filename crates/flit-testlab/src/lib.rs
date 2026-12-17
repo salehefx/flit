@@ -1,12 +1,10 @@
 //! A tiny controllable HTTP/1.1 server used by Flit's tests and manual development.
 //!
 //! Routes:
-//! - `/file`                  normal range-capable file
-//!   query: `drop_after=N`      truncate each response body to N bytes (server closes early)
-//!          `delay_ms=N`        sleep N ms between body chunks
-//!          `chunk_size=N`      body chunk size for delay (default 16 KiB)
-//!          `filename=NAME`     add Content-Disposition attachment filename
-//!          `error_first=N&error_status=500` fail the first N requests for this path
+//! - `/file`: normal range-capable file. Query options: `drop_after=N` truncates each response
+//!   body to N bytes (server closes early); `delay_ms=N` sleeps N ms between body chunks;
+//!   `chunk_size=N` sets the delay chunk size (default 16 KiB); `filename=NAME` adds a
+//!   Content-Disposition filename; `error_first=N&error_status=500` fails the first N requests.
 //! - `/norange`               ignore Range and return 200 with the whole body
 //! - `/redirect`              302 to `/file`
 //! - `/chunked`               200 without Content-Length, closes when the body ends
@@ -39,6 +37,10 @@ impl TestState {
 
     pub fn len(&self) -> usize {
         self.data.lock().unwrap().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     pub fn set_data(&self, data: Vec<u8>) {
@@ -82,16 +84,11 @@ impl TestServer {
         });
         let server_state = state.clone();
         let join = tokio::spawn(async move {
-            loop {
-                match listener.accept().await {
-                    Ok((stream, _)) => {
-                        let st = server_state.clone();
-                        tokio::spawn(async move {
-                            let _ = handle_connection(stream, st).await;
-                        });
-                    }
-                    Err(_) => break,
-                }
+            while let Ok((stream, _)) = listener.accept().await {
+                let st = server_state.clone();
+                tokio::spawn(async move {
+                    let _ = handle_connection(stream, st).await;
+                });
             }
         });
         Ok(Self {
@@ -274,15 +271,14 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<TestState>) -> std:
     let supports_range = !no_range && matches!(path.as_str(), "/file" | "/" | "/redirect-target");
 
     // If-Range: serve the whole file (200) when the validator does not match.
-    let mut if_range_ok = true;
-    if let Some(if_range) = req.headers.get("if-range") {
-        let candidate = if_range.trim();
-        if candidate == etag || candidate == last_modified {
-            if_range_ok = true;
-        } else {
-            if_range_ok = false;
-        }
-    }
+    let if_range_ok = req
+        .headers
+        .get("if-range")
+        .map(|if_range| {
+            let candidate = if_range.trim();
+            candidate == etag || candidate == last_modified
+        })
+        .unwrap_or(true);
 
     let mut status = 200u16;
     let mut start = 0u64;

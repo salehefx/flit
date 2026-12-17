@@ -252,6 +252,7 @@ impl SettingsState {
 
 pub struct FlitApp {
     handle: UiHandle,
+    logo_texture: egui::TextureHandle,
     runtime: tokio::runtime::Handle,
     probe_client: reqwest::Client,
     probe_tx: Sender<LinkProbeMsg>,
@@ -296,8 +297,21 @@ impl FlitApp {
         let tray = create_tray().ok();
         // Ensures `logic` keeps running while the window starts hidden in the tray.
         ctx.request_repaint_after(Duration::from_millis(250));
+        let (logo_rgba, logo_w, logo_h) = load_logo_png(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/logo/icon-64.png"
+        )));
+        let logo_texture = ctx.load_texture(
+            "flit-logo",
+            egui::ColorImage::from_rgba_unmultiplied(
+                [logo_w as usize, logo_h as usize],
+                &logo_rgba,
+            ),
+            egui::TextureOptions::LINEAR,
+        );
         Self {
             handle,
+            logo_texture,
             runtime,
             probe_client: build_client().unwrap_or_else(|_| reqwest::Client::new()),
             probe_tx,
@@ -647,8 +661,12 @@ impl FlitApp {
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.add_space(4.0);
-                    ui.label(RichText::new("Flit").size(21.0).strong().color(ACCENT));
-                    ui.add_space(8.0);
+                    ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                        self.logo_texture.id(),
+                        Vec2::splat(28.0),
+                    )));
+                    ui.label(RichText::new("Flit").size(20.0).strong().color(ACCENT));
+                    ui.add_space(6.0);
                     if ui
                         .add(primary_button("+ Add URL"))
                         .on_hover_text("Download a single link")
@@ -3208,7 +3226,10 @@ fn create_tray() -> Result<TrayState, String> {
         .map_err(|e| e.to_string())?;
     menu.append(&exit_item).map_err(|e| e.to_string())?;
 
-    let (rgba, w, h) = make_app_icon();
+    let (rgba, w, h) = load_logo_png(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../assets/logo/icon-64.png"
+    )));
     let icon = Icon::from_rgba(rgba, w, h).map_err(|e| e.to_string())?;
     let tray_icon = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
@@ -3230,52 +3251,26 @@ fn create_tray() -> Result<TrayState, String> {
     })
 }
 
-/// Generate a simple original Flit icon (blue rounded tile with a white downward arrow).
-fn make_app_icon() -> (Vec<u8>, u32, u32) {
-    const SIZE: i32 = 32;
-    const CORNER: i32 = 6;
-    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let idx = ((y * SIZE + x) * 4) as usize;
-            let dx = if x < CORNER {
-                CORNER - x
-            } else if x >= SIZE - CORNER {
-                x - (SIZE - 1 - CORNER)
-            } else {
-                0
-            };
-            let dy = if y < CORNER {
-                CORNER - y
-            } else if y >= SIZE - CORNER {
-                y - (SIZE - 1 - CORNER)
-            } else {
-                0
-            };
-            if dx * dx + dy * dy > CORNER * CORNER {
-                continue;
-            }
-            // Blue gradient background.
-            let t = (x + y) as f32 / (2.0 * (SIZE - 1) as f32);
-            let mut r = (37.0 + 18.0 * t) as u8;
-            let mut g = (99.0 - 30.0 * t) as u8;
-            let mut b = (235.0 - 20.0 * t) as u8;
-            // White downward arrow: vertical shaft + arrow head.
-            let cx = 16;
-            let shaft = (cx - 2..=cx + 1).contains(&x) && (7..=19).contains(&y);
-            let head = (17..=25).contains(&y) && (x - cx).abs() <= (25 - y);
-            if shaft || head {
-                r = 255;
-                g = 255;
-                b = 255;
-            }
-            rgba[idx] = r;
-            rgba[idx + 1] = g;
-            rgba[idx + 2] = b;
-            rgba[idx + 3] = 255;
-        }
+/// Decode one of the embedded Flit logo PNGs into raw RGBA bytes.
+fn load_logo_png(bytes: &[u8]) -> (Vec<u8>, u32, u32) {
+    let image = image::load_from_memory(bytes)
+        .expect("embedded Flit icon must be a valid PNG")
+        .to_rgba8();
+    let (width, height) = image.dimensions();
+    (image.into_raw(), width, height)
+}
+
+/// Window/taskbar icon shown by Windows for the Flit main window.
+pub fn window_icon() -> egui::IconData {
+    let (rgba, width, height) = load_logo_png(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../assets/logo/icon-256.png"
+    )));
+    egui::IconData {
+        rgba,
+        width,
+        height,
     }
-    (rgba, SIZE as u32, SIZE as u32)
 }
 
 fn queue_combo(ui: &mut egui::Ui, id: &str, queues: &[QueueRecord], selected: &mut i64) -> bool {

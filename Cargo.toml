@@ -42,9 +42,11 @@ egui_extras = "0.38"
 tray-icon = { version = "0.28", default-features = false }
 arboard = "3"
 open = "5"
+image = { version = "0.25", default-features = false, features = ["png"] }
 librqbit = { version = "9.1.0", default-features = false, features = ["default-tls"] }
 windows-sys = { version = "0.59", features = [] }
 tempfile = "3"
+winresource = "0.1"
 
 flit-core = { path = "crates/flit-core" }
 flit-http = { path = "crates/flit-http" }

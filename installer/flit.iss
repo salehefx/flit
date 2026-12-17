@@ -1,0 +1,74 @@
+#define MyAppName "Flit"
+#define MyAppVersion "0.1.0"
+#define MyAppPublisher "Flit"
+#define MyAppExeName "flit.exe"
+
+[Setup]
+AppId={{7E4B0C52-3F6D-4A0B-9D1B-5A8A2B9C6E41}
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}
+AppVerName={#MyAppName} {#MyAppVersion}
+AppPublisher={#MyAppPublisher}
+DefaultDirName={localappdata}\Programs\Flit
+DefaultGroupName=Flit
+DisableProgramGroupPage=yes
+AllowNoIcons=yes
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+OutputDir=..\dist\installer
+OutputBaseFilename=Flit-Setup-{#MyAppVersion}
+SetupIconFile=..\assets\logo\flit.ico
+UninstallDisplayIcon={app}\flit.exe
+LicenseFile=..\LICENSE
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+CloseApplications=yes
+RestartApplications=no
+MinVersion=10.0
+VersionInfoVersion=0.1.0.0
+VersionInfoProductName=Flit
+VersionInfoDescription=Flit Setup
+VersionInfoCompany=Flit
+VersionInfoCopyright=GPL-3.0-or-later
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "startup"; Description: "Start Flit when Windows starts (minimized to the tray)"; GroupDescription: "Startup:"
+
+[Files]
+Source: "..\dist\Flit\flit.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\Flit\flit-host.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\Flit\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\Flit\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\Flit\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\Flit\extension\*"; DestDir: "{app}\extension"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{group}\Flit"; Filename: "{app}\flit.exe"
+Name: "{group}\Flit browser extension folder"; Filename: "{app}\extension"
+Name: "{group}\Uninstall Flit"; Filename: "{uninstallexe}"
+Name: "{userdesktop}\Flit"; Filename: "{app}\flit.exe"; Tasks: desktopicon
+
+[Registry]
+; Optional startup task. The in-app Settings toggle writes the same per-user value.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Flit"; ValueData: """{app}\flit.exe"" --tray"; Tasks: startup; Flags: uninsdeletevalue
+
+; Remove native-messaging host registrations on uninstall. These keys are created by
+; Flit's Settings > Register browser host button when the user sets up the extension.
+Root: HKCU; Subkey: "Software\Google\Chrome\NativeMessagingHosts\com.flit.host"; ValueType: none; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.flit.host"; ValueType: none; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Chromium\NativeMessagingHosts\com.flit.host"; ValueType: none; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\com.flit.host"; ValueType: none; Flags: uninsdeletekey
+
+[Run]
+Filename: "{app}\flit.exe"; Description: "{cm:LaunchProgram,Flit}"; Flags: nowait postinstall skipifsilent
+
+[UninstallDelete]
+; Remove the native-host manifest written by Flit. User data (downloads database, config, logs)
+; under %LOCALAPPDATA%\Flit is intentionally left in place on uninstall.
+Type: filesandordirs; Name: "{localappdata}\Flit\native-host"

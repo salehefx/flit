@@ -50,6 +50,44 @@ cargo build --release -p flit-app -p flit-host
 `flit.exe` and `flit-host.exe` must live in the same folder (Cargo puts both in
 `target\release` or `target\debug`).
 
+### Packaging (portable folder + installer)
+
+Inno Setup is required for the installer (Inno Setup 6 or 7; `ISCC.exe` is located
+automatically).
+
+```powershell
+# Portable folder under dist\Flit
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
+
+# Portable folder + per-user installer under dist\installer\Flit-Setup-0.1.0.exe
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-installer.ps1
+```
+
+The icon assets under `assets\logo` (SVG source, PNG sizes and multi-resolution `flit.ico`) are
+generated from `scripts\make-icons.ps1`; the same artwork is used for the exe resources, window
+icon, tray icon, installer and browser extension icons.
+
+## Installation
+
+### Installer (recommended)
+
+Run `dist\installer\Flit-Setup-0.1.0.exe`.
+
+- Per-user install to `%LOCALAPPDATA%\Programs\Flit` — no administrator prompt.
+- Adds Start Menu shortcuts, an optional Desktop shortcut, and an uninstaller.
+- Offers **Start Flit when Windows starts (minimized to the tray)** as an installer task (checked
+  by default; can be changed later in Flit Settings or Windows Task Manager → Startup apps).
+- Registers `flit.exe` as the browser native-messaging host only when you paste your extension ID
+  in Flit Settings → Register browser host.
+- Uninstall removes the app, shortcuts, startup value, browser host registry keys and the native
+  host manifest; your download database/config/logs under `%LOCALAPPDATA%\Flit` are kept.
+
+### Portable folder
+
+`dist\Flit\flit.exe` can be run directly without installing. `flit.exe` and `flit-host.exe` must
+stay together, and the portable folder still keeps its database/config/logs in
+`%LOCALAPPDATA%\Flit`.
+
 ## Using Flit
 
 ### Adding downloads
@@ -78,6 +116,9 @@ cargo build --release -p flit-app -p flit-host
 - Closing the window hides to the tray while Flit keeps running. Choose **Exit** from the tray
   (or use the window close only when close-to-tray is disabled) to actually quit. The tray menu
   has Open Flit, Pause all, Resume all, and Exit.
+- **Start with Windows:** Settings → *Start Flit with Windows* writes the per-user startup entry
+  (`flit.exe --tray`). The installer also offers this as a task; both point at the installed
+  `flit.exe`.
 
 ### Scheduler
 
@@ -108,14 +149,15 @@ downloads). Right side: **Schedule** and **Files in queue**.
 
 ### Browser integration (Chrome / Brave)
 
-The extension lives in `extension/` and needs no build step. See
-[`extension/README.md`](extension/README.md) for the full details.
+The extension lives in `extension/` (or `extension/` next to the installed app) and needs no
+build step. See [`extension/README.md`](extension/README.md) for the full details.
 
 Quick setup:
 
-1. Build the workspace so `flit-host.exe` exists next to `flit.exe`.
+1. Install Flit (or build the workspace) so `flit-host.exe` exists next to `flit.exe`.
 2. In Chrome (`chrome://extensions`) or Brave (`brave://extensions`), enable **Developer mode**,
-   click **Load unpacked**, and select the `extension` folder.
+   click **Load unpacked**, and select the `extension` folder (Start Menu has a shortcut that
+   opens the installed extension folder).
 3. Copy the 32-character extension ID shown on the card.
 4. Start Flit → **Settings** → paste the ID under **Browser integration** → click
    **Register browser host**.
@@ -197,8 +239,9 @@ one-time runs and countdown policy.
   browser-protected download may need to be re-handed from the browser if the site rejects
   cookie-less requests.
 - Seeding is off by default; per-torrent runtime speed limits are not in the UI yet.
-- The installer, auto-update and code signing are not built yet. Debug builds keep a console
-  window open; release builds hide it.
+- Auto-update and code signing are not built yet. The installer is unsigned, so Windows
+  SmartScreen may show a warning when it is downloaded from the internet. Debug builds keep a
+  console window open; release builds hide it.
 - Windows 10 is supported by the code paths used but was not separately tested on a Windows 10
   machine during development.
 

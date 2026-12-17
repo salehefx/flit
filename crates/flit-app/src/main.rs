@@ -4,6 +4,8 @@ mod ipc;
 mod service;
 mod ui;
 
+use std::sync::Arc;
+
 use flit_core::paths;
 use service::Command;
 
@@ -114,6 +116,7 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([700.0, 440.0])
             .with_position([24.0, 12.0])
             .with_clamp_size_to_monitor_size(true)
+            .with_icon(Arc::new(ui::window_icon()))
             .with_visible(!start_hidden),
         ..Default::default()
     };

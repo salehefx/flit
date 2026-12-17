@@ -1,4 +1,5 @@
 /target/
+/dist/
 **/*.flit.part
 *.pdb
 *.log

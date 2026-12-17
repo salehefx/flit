@@ -77,8 +77,9 @@ Run `dist\installer\Flit-Setup-0.1.0.exe`.
 - Adds Start Menu shortcuts, an optional Desktop shortcut, and an uninstaller.
 - Offers **Start Flit when Windows starts (minimized to the tray)** as an installer task (checked
   by default; can be changed later in Flit Settings or Windows Task Manager → Startup apps).
-- Registers `flit.exe` as the browser native-messaging host only when you paste your extension ID
-  in Flit Settings → Register browser host.
+- Automatically registers `flit-host.exe` as the browser native-messaging host for Flit's pinned
+  extension ID (Chrome, Brave, Chromium and Edge registry locations). Loading the unpacked
+  extension is the only browser step; no extension ID copy/paste is needed.
 - Uninstall removes the app, shortcuts, startup value, browser host registry keys and the native
   host manifest; your download database/config/logs under `%LOCALAPPDATA%\Flit` are kept.
 
@@ -152,16 +153,29 @@ downloads). Right side: **Schedule** and **Files in queue**.
 The extension lives in `extension/` (or `extension/` next to the installed app) and needs no
 build step. See [`extension/README.md`](extension/README.md) for the full details.
 
+**Stable extension ID:** the extension pins a fixed ID (`dffeholcjjdphalijhckpfbgipplecoa`) in its
+manifest, so loading it unpacked on any machine gives the same ID. The installer automatically
+registers the browser native-messaging host for that ID; there is no ID to copy or paste.
+
 Quick setup:
 
-1. Install Flit (or build the workspace) so `flit-host.exe` exists next to `flit.exe`.
-2. In Chrome (`chrome://extensions`) or Brave (`brave://extensions`), enable **Developer mode**,
-   click **Load unpacked**, and select the `extension` folder (Start Menu has a shortcut that
+1. Install Flit (the host is registered automatically) — or for a portable/dev build run
+   `flit.exe --register-browser-host` once, or use the guided helper:
+   `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-browser-extension.ps1`
+   (it registers the host, opens the extension folder in Explorer, copies its path, and opens
+   the extensions page in installed Chrome/Brave/Edge).
+2. Open `chrome://extensions` or `brave://extensions`, turn on **Developer mode**, click
+   **Load unpacked**, and choose the `extension` folder (Start Menu also has a shortcut that
    opens the installed extension folder).
-3. Copy the 32-character extension ID shown on the card.
-4. Start Flit → **Settings** → paste the ID under **Browser integration** → click
-   **Register browser host**.
-5. Reload the extension if needed and restart the browser once.
+3. That's it. If the browser was already open while installing/registering, reload the extension
+   or restart the browser once. The Settings page has a **Register browser host** button to
+   repair the registration if needed; the **Extra extension ID** field is only for a future
+   Chrome Web Store-published ID.
+
+A fully click-once “Add to Chrome → Enable” flow (like IDM's store extension) would require
+publishing Flit's extension on the Chrome Web Store; browsers do not let installers silently load
+extensions. The pinned-ID unpacked flow above removes the ID step and needs only Developer mode →
+Load unpacked once.
 
 What the extension does:
 

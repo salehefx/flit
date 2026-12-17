@@ -14,7 +14,8 @@ fn usage() -> &'static str {
      \n\
      USAGE:\n\
        flit [URL | magnet-link | file.torrent]\n\
-       flit --tray        start hidden in the notification area\n"
+       flit --tray        start hidden in the notification area\n\
+       flit --register-browser-host   register the browser extension helper and exit\n"
 }
 
 fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
@@ -60,6 +61,20 @@ fn main() -> eframe::Result<()> {
     if raw_args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{}", usage());
         return Ok(());
+    }
+    // Headless helper used by the installer and setup scripts: registers the browser
+    // native-messaging host for Flit's pinned extension ID and exits.
+    if raw_args.iter().any(|a| a == "--register-browser-host") {
+        match ipc::register_native_host(None) {
+            Ok(message) => {
+                println!("{message}");
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
     }
     let mut start_hidden = false;
     let mut targets: Vec<String> = Vec::new();

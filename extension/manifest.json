@@ -3,6 +3,7 @@
   "name": "Flit Browser Helper",
   "version": "0.1.0",
   "description": "Hands browser downloads and page links to the Flit download manager on Windows.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtvSrvtNdscLEH1h9IuPJPV6xXY6QyahJNmDLEm/8EK56y5GlypukOPBs2fdLPqVkJO48OQ1YkX4Tq43fhh1nCQ/bddBOqbLJogbMSuE/xpArSCgk2hYpJXWzndOrGO1GnA3PVXmElUdyES+G69H6D9q3aHY/lGdgMcUt50gYhT+6VNzjKg6R3uHblBEMLTe1PEUlCI9pVh9ssFDj4XPI4Nt3e2s+2Gpu9Y6y+zM63k/svfbXSrUvfrqNOe5vfOnvVcx8Ep8/qvX8UkroZJz3yI5+mRPuOGf5Yx3mDtdLktehaQvi0srv8MqT6xaPGm3VO2peH1Pr2tGXah1png342wIDAQAB",
   "permissions": [
     "downloads",
     "cookies",

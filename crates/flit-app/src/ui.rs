@@ -2817,26 +2817,20 @@ impl FlitApp {
                         ui.add_space(8.0);
                         ui.label(RichText::new("BROWSER INTEGRATION (CHROME / BRAVE)").size(11.0).strong().color(ui.visuals().weak_text_color()));
                         ui.label(
-                            RichText::new("Load the extension/ folder unpacked in Chrome or Brave, copy its 32-character ID from chrome://extensions, paste it here, then click Register browser host.")
+                            RichText::new("Flit's extension has a fixed ID, and its browser host is registered automatically by the installer (or Register below). Load the extension/ folder unpacked once in Chrome or Brave — no ID copy/paste is needed. The field below is only for an extra/store-published extension ID.")
                                 .size(12.0)
                                 .color(ui.visuals().weak_text_color()),
                         );
                         ui.horizontal(|ui| {
-                            ui.label("Extension ID");
+                            ui.label("Extra extension ID");
                             ui.add(
                                 egui::TextEdit::singleline(&mut state.form.browser_extension_id)
-                                    .hint_text("32 characters, e.g. abcdefghijklmnopabcdefghijklmnop")
+                                    .hint_text("Pinned unpacked ID is used automatically")
                                     .desired_width(360.0),
                             );
                         });
                         ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(
-                                    !state.form.browser_extension_id.trim().is_empty(),
-                                    egui::Button::new("Register browser host"),
-                                )
-                                .clicked()
-                            {
+                            if ui.button("Register browser host").clicked() {
                                 register = true;
                             }
                             ui.label(

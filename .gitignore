@@ -13,3 +13,4 @@ Thumbs.db
 *.db-wal
 .flit-local/
 extension/keys/
+.extension-key.pem

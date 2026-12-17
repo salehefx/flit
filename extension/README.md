@@ -14,7 +14,8 @@ an unpacked extension.
 | `manifest.json` | MV3 manifest, permissions, action popup, and icons. |
 | `background.js` | Service worker: native messaging, auto-capture, context menus, link collection. |
 | `popup.html`, `popup.css`, `popup.js` | Toolbar popup: host status, auto-capture toggle, and link collection button. |
-| `icons/icon16.png`, `icon32.png`, `icon48.png`, `icon128.png` | Original generated Flit mark (blue rounded square with a white down arrow). |
+| `extension-id.txt` | The pinned unpacked extension ID (`dffeholcjjdphalijhckpfbgipplecoa`). |
+| `icons/icon16.png`, `icon32.png`, `icon48.png`, `icon128.png` | Flit logo mark (blue gradient rounded tile, white down arrow with speed lines), generated from `scripts/make-icons.ps1`. |
 
 ## Loading the extension unpacked
 
@@ -24,8 +25,6 @@ an unpacked extension.
 2. Turn on **Developer mode** (top right).
 3. Click **Load unpacked** and select this `extension` folder (the folder containing `manifest.json`).
 4. Optionally pin **Flit Browser Helper** from the extensions (puzzle-piece) menu.
-5. Find the extension's **ID** on its card in `chrome://extensions` (shown in Developer mode, with a
-   copy button).
 
 ### Brave
 
@@ -33,55 +32,51 @@ an unpacked extension.
 2. Turn on **Developer mode**.
 3. Click **Load unpacked** and select this `extension` folder.
 4. Optionally pin **Flit Browser Helper** from the extensions menu.
-5. Copy the extension **ID** shown on the card.
 
-No `key` is set in `manifest.json`, so the browser assigns the unpacked extension ID. The ID is
-normally stable for the same folder location, but it can change if the folder is moved or the
-extension is re-added. Register the ID shown by the browser you are using.
+`manifest.json` contains a `"key"`, so the unpacked extension always gets the pinned ID
+`dffeholcjjdphalijhckpfbgipplecoa` regardless of where the folder is located. There is no ID to
+copy or paste. You can also run `scripts\setup-browser-extension.ps1` from the repository, which
+registers the host, opens this folder in Explorer, copies its path to the clipboard, and opens the
+extensions page in installed browsers.
 
 ## Registering the native host (`com.flit.host`)
 
-The extension cannot work until Flit's native messaging host is registered for the browser and
-extension ID:
+The extension cannot work until Flit's native messaging host (`flit-host.exe`) is registered for
+Flit's pinned extension ID.
 
-1. Install Flit and make sure its native host binary, `flit-host.exe`, is installed.
-2. Open **Flit Settings** and use its browser integration / native host helper to register or repair
-   the host for Chrome and/or Brave. When asked, supply the extension ID copied from that browser's
-   extensions page (`chrome://extensions` or `brave://extensions`), or use the helper's refresh/copy
-   action to pass it to Flit.
-3. Start Flit. Click the extension icon; the popup should say **Flit is running**.
-4. If registration was done while the browser was open and the host is still reported as not
-   reachable, fully restart the browser and try again.
+- **Installed Flit:** the Inno Setup installer automatically runs `flit.exe --register-browser-host`
+  and registers the host for Chrome, Brave, Chromium and Edge registry locations.
+- **Portable / development build:** run `flit.exe --register-browser-host` once, or open
+  **Flit Settings → Register browser host**.
+- Start Flit. Click the extension icon; the popup should say **Flit is running**.
+- If registration was done while the browser was open and the host is still reported as not
+  reachable, reload the extension or fully restart the browser.
+- The Settings field labeled **Extra extension ID** is only needed if you also install a differently
+  ID'd build (for example a future Chrome Web Store listing); both IDs are then written to
+  `allowed_origins`.
 
-Flit owns the native host manifest and the Windows registry entries. Chrome and Brave each need their
-own registration, and each registered manifest must allow the extension ID actually loaded in that
-browser.
+Flit writes the native host manifest to `%LOCALAPPDATA%\Flit\native-host\com.flit.host.json` and
+points browsers at it through per-user registry values:
 
-For reference, the native host manifest on Windows will look like this (Flit writes the actual path
-and extension ID):
+- Chrome: `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.flit.host`
+- Brave: `HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.flit.host`
+- Chromium: `HKCU\Software\Chromium\NativeMessagingHosts\com.flit.host`
+- Edge: `HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.flit.host`
+
+The manifest looks like this (Flit writes the actual `flit-host.exe` path):
 
 ```json
 {
   "name": "com.flit.host",
-  "description": "Flit native messaging host",
-  "path": "C:\\Program Files\\Flit\\flit-host.exe",
+  "description": "Flit browser download handoff host",
+  "path": "C:\\Users\\<you>\\AppData\\Local\\Programs\\Flit\\flit-host.exe",
   "type": "stdio",
-  "allowed_origins": ["chrome-extension://<EXTENSION_ID>/"]
+  "allowed_origins": ["chrome-extension://dffeholcjjdphalijhckpfbgipplecoa/"]
 }
 ```
 
-Flit's installer or Settings helper writes the manifest to a Flit-owned location such as
-`%LOCALAPPDATA%\Flit\NativeMessagingHosts\com.flit.host.json` and points the browser at it through the
-per-user registry value:
-
-- Chrome: `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.flit.host` (default value = full path
-  to the manifest JSON)
-- Brave: `HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.flit.host` (default
-  value = full path to the manifest JSON)
-
-Exact installation paths are determined by Flit; use **Flit Settings** to register or repair rather
-than editing these by hand. If the extension ID changes, repair the registration so
-`allowed_origins` contains the new `chrome-extension://<EXTENSION_ID>/` value.
+The uninstaller removes these registry values and the native-host manifest folder; your Flit data
+(download database, config, logs) is left in place.
 
 ## What it does
 
@@ -301,8 +296,10 @@ browser's extensions page.
   (no iframes), and only anchors present in the DOM at click time are collected. Links are deduped by
   exact URL (fragments count as different URLs), capped at 5000, and link text is capped at 300
   characters per link.
-- **No pinned extension ID.** `manifest.json` intentionally has no `key`. If the unpacked ID changes,
-  re-register the host through Flit Settings.
+- **Pinned unpacked extension ID.** `manifest.json` includes a `key`, so the unpacked ID is always
+  `dffeholcjjdphalijhckpfbgipplecoa`; the installer pre-registers the native host for it. A Chrome
+  Web Store publication would get its own listing/review and ID; the Settings "Extra extension ID"
+  field can allow that ID as well.
 - **Local-only settings and no store packaging.** `autoCapture` is stored in `chrome.storage.local`
   and is not synced across profiles or browsers. This is an unpacked personal v1 extension: there is
   no store listing, auto-update channel, options page, or notification UI yet. Chrome and Brave are

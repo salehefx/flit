@@ -66,6 +66,7 @@ Root: HKCU; Subkey: "Software\Chromium\NativeMessagingHosts\com.flit.host"; Valu
 Root: HKCU; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\com.flit.host"; ValueType: none; Flags: uninsdeletekey
 
 [Run]
+Filename: "{app}\flit.exe"; Parameters: "--register-browser-host"; Flags: runhidden waituntilterminated; StatusMsg: "Registering browser extension helper..."
 Filename: "{app}\flit.exe"; Description: "{cm:LaunchProgram,Flit}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]

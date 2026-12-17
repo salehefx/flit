@@ -318,16 +318,49 @@ fn host_registry_keys() -> Vec<&'static str> {
     ]
 }
 
-/// Create the native host manifest for the given unpacked extension id and register it for
-/// Chrome and Brave (plus Chromium/Edge). Returns a short success description.
-pub fn register_native_host(extension_id: &str) -> Result<String, String> {
-    let id = extension_id.trim();
-    if id.len() != 32 || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return Err(
-            "Enter the 32-character extension ID shown on chrome://extensions (Developer mode)."
-                .to_string(),
-        );
+/// Stable extension ID pinned in `extension/manifest.json` (`key`). Loading the unpacked
+/// extension on any machine produces this ID, so the native host can be registered before the
+/// user even opens chrome://extensions.
+pub fn pinned_extension_id() -> &'static str {
+    include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../extension/extension-id.txt"
+    ))
+    .trim()
+}
+
+fn valid_extension_id(id: &str) -> bool {
+    id.len() == 32 && id.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// Create the native host manifest and register it for Chrome and Brave (plus Chromium/Edge).
+///
+/// The pinned unpacked-extension ID is always allowed. Pass `extra_extension_id` (for example a
+/// future store-published ID) to allow an additional origin. Returns a short success description.
+pub fn register_native_host(extra_extension_id: Option<&str>) -> Result<String, String> {
+    let pinned = pinned_extension_id();
+    if !valid_extension_id(pinned) {
+        return Err("Flit's pinned extension ID file is invalid.".to_string());
     }
+    let mut ids: Vec<String> = vec![pinned.to_string()];
+    if let Some(extra) = extra_extension_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        if !valid_extension_id(extra) {
+            return Err(
+                "Extension ID must be the 32-character ID shown on chrome://extensions."
+                    .to_string(),
+            );
+        }
+        if extra != pinned {
+            ids.push(extra.to_string());
+        }
+    }
+    let allowed_origins: Vec<String> = ids
+        .iter()
+        .map(|id| format!("chrome-extension://{id}/"))
+        .collect();
     let exe = std::env::current_exe().map_err(|e| format!("cannot locate Flit executable: {e}"))?;
     let host_exe = exe
         .parent()
@@ -348,7 +381,7 @@ pub fn register_native_host(extension_id: &str) -> Result<String, String> {
         "description": "Flit browser download handoff host",
         "path": host_exe.to_string_lossy(),
         "type": "stdio",
-        "allowed_origins": [format!("chrome-extension://{id}/")]
+        "allowed_origins": allowed_origins
     });
     let text = serde_json::to_string_pretty(&manifest)
         .map_err(|e| format!("could not encode host manifest: {e}"))?;
@@ -383,7 +416,8 @@ pub fn register_native_host(extension_id: &str) -> Result<String, String> {
             failures.join("; ")
         ));
     }
+    let id_list = ids.join(", ");
     Ok(format!(
-        "Browser host registered for extension {id}. Reload the extension in Chrome/Brave, then restart the browser if needed."
+        "Browser host registered for extension {id_list}. If the browser was already open, reload the extension or restart the browser."
     ))
 }

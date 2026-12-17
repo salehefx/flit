@@ -695,7 +695,7 @@ impl AppService {
                 self.publish_snapshot();
             }
             Command::RegisterNativeHost { extension_id } => {
-                match ipc::register_native_host(&extension_id) {
+                match ipc::register_native_host(Some(&extension_id)) {
                     Ok(message) => {
                         self.settings.browser_extension_id = extension_id.trim().to_string();
                         let _ = self.settings.save(&paths::config_path());

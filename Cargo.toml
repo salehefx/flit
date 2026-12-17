@@ -42,6 +42,7 @@ egui_extras = "0.38"
 tray-icon = { version = "0.28", default-features = false }
 arboard = "3"
 open = "5"
+rfd = { version = "0.18", default-features = false, features = ["common-controls-v6"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 librqbit = { version = "9.1.0", default-features = false, features = ["default-tls"] }
 windows-sys = { version = "0.59", features = [] }

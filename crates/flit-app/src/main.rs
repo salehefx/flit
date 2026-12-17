@@ -6,7 +6,7 @@ mod ui;
 
 use std::sync::Arc;
 
-use flit_core::paths;
+use flit_core::{paths, Settings};
 use service::Command;
 
 fn usage() -> &'static str {
@@ -15,7 +15,9 @@ fn usage() -> &'static str {
      USAGE:\n\
        flit [URL | magnet-link | file.torrent]\n\
        flit --tray        start hidden in the notification area\n\
-       flit --register-browser-host   register the browser extension helper and exit\n"
+       flit --register-browser-host   register the browser extension helper and exit\n\
+       flit --init-defaults --download-dir DIR [--no-auto-sort]\n\
+                          create fresh settings and folders for the installer and exit\n"
 }
 
 fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
@@ -54,6 +56,43 @@ fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     }
 }
 
+/// Called by the installer as `flit.exe --init-defaults --download-dir <folder>`. Creates the
+/// download folder, `Torrents` and category subfolders, and writes initial settings only when no
+/// `config.toml` exists yet (reinstalls/upgrades keep the user's existing choices).
+fn init_default_settings(
+    download_dir: Option<String>,
+    auto_organize: bool,
+) -> Result<String, String> {
+    let config_path = paths::config_path();
+    if config_path.exists() {
+        return Ok(
+            "Existing Flit settings preserved; installer defaults were not changed.".to_string(),
+        );
+    }
+    let mut settings = Settings::default();
+    if let Some(dir) = download_dir
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+    {
+        let mut path = std::path::PathBuf::from(&dir);
+        if !path.is_absolute() {
+            let cwd =
+                std::env::current_dir().map_err(|e| format!("current folder unavailable: {e}"))?;
+            path = cwd.join(path);
+        }
+        settings.default_save_dir = path.to_string_lossy().to_string();
+    }
+    settings.auto_organize = auto_organize;
+    service::ensure_settings_folders(&settings)?;
+    settings
+        .save(&config_path)
+        .map_err(|e| format!("could not save {}: {e}", config_path.display()))?;
+    Ok(format!(
+        "Flit defaults initialized. Downloads root: {}",
+        settings.default_save_dir
+    ))
+}
+
 fn main() -> eframe::Result<()> {
     let _log_guard = init_logging();
 
@@ -61,6 +100,35 @@ fn main() -> eframe::Result<()> {
     if raw_args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{}", usage());
         return Ok(());
+    }
+    // Headless helper used by the installer: seeds fresh settings and creates the download
+    // category folders (never overwrites existing user settings).
+    if raw_args.iter().any(|a| a == "--init-defaults") {
+        let mut download_dir: Option<String> = None;
+        let mut auto_sort = true;
+        let mut index = 0usize;
+        while index < raw_args.len() {
+            match raw_args[index].as_str() {
+                "--download-dir" => {
+                    index += 1;
+                    download_dir = raw_args.get(index).cloned();
+                }
+                "--no-auto-sort" => auto_sort = false,
+                "--auto-sort" => auto_sort = true,
+                _ => {}
+            }
+            index += 1;
+        }
+        match init_default_settings(download_dir, auto_sort) {
+            Ok(message) => {
+                println!("{message}");
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
     }
     // Headless helper used by the installer and setup scripts: registers the browser
     // native-messaging host for Flit's pinned extension ID and exits.

@@ -16,10 +16,12 @@ pub fn app_config_dir() -> PathBuf {
     }
 }
 
+/// Default downloads root: `%USERPROFILE%\Downloads\Flit`. Category folders and `Torrents` are
+/// created inside it.
 pub fn default_download_dir() -> PathBuf {
     match std::env::var_os("USERPROFILE") {
-        Some(home) => PathBuf::from(home).join("Downloads"),
-        None => PathBuf::from("."),
+        Some(home) => PathBuf::from(home).join("Downloads").join("Flit"),
+        None => PathBuf::from("Flit"),
     }
 }
 

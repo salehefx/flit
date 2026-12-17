@@ -11,7 +11,7 @@ AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf}\Flit
 UsePreviousAppDir=no
-DisableDirPage=yes
+DisableDirPage=no
 DefaultGroupName=Flit
 DisableProgramGroupPage=yes
 AllowNoIcons=yes
@@ -73,6 +73,7 @@ Root: HKCU; Subkey: "Software\Chromium\NativeMessagingHosts\com.flit.host"; Valu
 Root: HKCU; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\com.flit.host"; ValueType: none; Flags: uninsdeletekey
 
 [Run]
+Filename: "{app}\flit.exe"; Parameters: "--init-defaults --download-dir ""{code:GetDownloadDir}"""; Flags: runhidden waituntilterminated; StatusMsg: "Creating your download folders..."
 Filename: "{app}\flit.exe"; Parameters: "--register-browser-host"; Flags: runhidden waituntilterminated; StatusMsg: "Registering browser extension helper..."
 Filename: "{app}\flit.exe"; Description: "{cm:LaunchProgram,Flit}"; Flags: nowait postinstall skipifsilent
 
@@ -80,3 +81,80 @@ Filename: "{app}\flit.exe"; Description: "{cm:LaunchProgram,Flit}"; Flags: nowai
 ; Remove the native-host manifest written by Flit. User data (downloads database, config, logs)
 ; under %LOCALAPPDATA%\Flit is intentionally left in place on uninstall.
 Type: filesandordirs; Name: "{localappdata}\Flit\native-host"
+
+[Code]
+var
+  DownloadDirPage: TInputDirWizardPage;
+
+function GetDefaultDownloadDir(): String;
+var
+  ParamValue, UserProfile: String;
+begin
+  ParamValue := ExpandConstant('{param:DOWNLOADDIR|}');
+  if ParamValue <> '' then
+    Result := ParamValue
+  else
+  begin
+    UserProfile := GetEnv('USERPROFILE');
+    if UserProfile = '' then
+      UserProfile := ExpandConstant('{userdocs}');
+    Result := AddBackslash(UserProfile) + 'Downloads\Flit';
+  end;
+end;
+
+procedure InitializeWizard();
+begin
+  DownloadDirPage := CreateInputDirPage(wpSelectDir,
+    'Choose download folder',
+    'Where should Flit save downloaded files?',
+    'Setup creates category folders for normal downloads (Video, Music, Compressed, Images, Documents, Programs, Other) and a Torrents folder inside this folder. You can change this later in Flit Settings.',
+    False,
+    'New Folder');
+  DownloadDirPage.Add('Download folder:');
+  DownloadDirPage.Values[0] := GetDefaultDownloadDir();
+end;
+
+function GetDownloadDir(Param: String): String;
+begin
+  if DownloadDirPage <> nil then
+    Result := DownloadDirPage.Values[0]
+  else
+    Result := GetDefaultDownloadDir();
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  Dir, Pf, Pf86: String;
+begin
+  Result := True;
+  if CurPageID = wpSelectDir then
+  begin
+    if not IsAdminInstallMode then
+    begin
+      Dir := Uppercase(WizardDirValue);
+      Pf := Uppercase(ExpandConstant('{commonpf}'));
+      Pf86 := Uppercase(ExpandConstant('{commonpf32}'));
+      if ((Length(Dir) >= Length(Pf)) and (Copy(Dir, 1, Length(Pf)) = Pf)) or
+         ((Length(Dir) >= Length(Pf86)) and (Copy(Dir, 1, Length(Pf86)) = Pf86)) then
+      begin
+        MsgBox('That folder needs administrator rights.' + #13#10#13#10 +
+               'Choose a folder under your user profile, or go back and choose "Install for all users".',
+               mbError, MB_OK);
+        Result := False;
+      end;
+    end;
+  end
+  else if (DownloadDirPage <> nil) and (CurPageID = DownloadDirPage.ID) then
+  begin
+    if Trim(DownloadDirPage.Values[0]) = '' then
+    begin
+      MsgBox('Choose a download folder.', mbError, MB_OK);
+      Result := False;
+    end
+    else if not ForceDirectories(DownloadDirPage.Values[0]) then
+    begin
+      MsgBox('Setup could not create that download folder. Choose another folder.', mbError, MB_OK);
+      Result := False;
+    end;
+  end;
+end;

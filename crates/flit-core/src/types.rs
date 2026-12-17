@@ -195,6 +195,11 @@ pub struct DownloadRecord {
     pub queue_id: i64,
     pub position: i64,
     pub status: DownloadStatus,
+    /// True until the destination folder has been resolved by the category rules. While true,
+    /// `save_dir` holds the downloads root placeholder and the HTTP engine receives a folder
+    /// resolver. Explicit folder overrides and torrents always store this as false.
+    #[serde(default)]
+    pub auto_organize: bool,
     pub size: Option<u64>,
     pub downloaded: u64,
     pub error: Option<String>,

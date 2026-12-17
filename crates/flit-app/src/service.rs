@@ -10,13 +10,13 @@ use std::time::{Duration, Instant};
 
 use chrono::{Local, NaiveTime, Utc};
 use flit_core::{
-    now_unix, paths, AfterFinish, BrowserCapture, BrowserCollectedLinks, CheckpointData,
-    CollectedLink, DownloadKind, DownloadRecord, DownloadStatus, HttpResume, ProbeInfo,
-    QueueRecord, ScheduleRecord, ScheduleStart, Settings,
+    folders_to_create, now_unix, paths, resolve_download_folder, AfterFinish, BrowserCapture,
+    BrowserCollectedLinks, CheckpointData, CollectedLink, DownloadKind, DownloadRecord,
+    DownloadStatus, HttpResume, ProbeInfo, QueueRecord, ScheduleRecord, ScheduleStart, Settings,
 };
 use flit_http::{
-    build_client, run_download, DownloadEvent, HttpOutcome, HttpRequest, ProgressSnapshot,
-    RateLimiter, SegmentProgress,
+    build_client, run_download, DownloadEvent, FolderResolver, HttpOutcome, HttpRequest,
+    ProgressSnapshot, RateLimiter, SegmentProgress,
 };
 use flit_platform::PowerControl;
 use flit_scheduler::{validate_schedule, ActionCountdown, ScheduleCommand, ScheduleEngine};
@@ -39,6 +39,9 @@ pub struct AddUrlItem {
     pub filename: Option<String>,
     #[serde(default)]
     pub headers: Vec<(String, String)>,
+    /// Explicit per-item folder override. None means use the automatic category/Torrents rules.
+    #[serde(default)]
+    pub dest_dir: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -56,9 +59,13 @@ pub struct ScheduleDraft {
 pub enum Command {
     AddUrls {
         items: Vec<AddUrlItem>,
+        /// Specific folder used for items without their own `dest_dir` when `organize` is false.
         dest_dir: Option<String>,
         queue_id: Option<i64>,
         start_now: bool,
+        /// True: HTTP items are sorted into category folders (or use their own override).
+        /// Torrents always default to `<root>\\Torrents` unless an item overrides its folder.
+        organize: bool,
     },
     AddTorrent {
         input: TorrentInput,
@@ -108,6 +115,10 @@ pub enum Command {
     OpenFile(Uuid),
     OpenFolder(Uuid),
     OpenTarget(String),
+    ChangeDownloadFolder {
+        id: Uuid,
+        folder: String,
+    },
     SetDownloadLimit {
         id: Uuid,
         bytes_per_sec: u64,
@@ -395,6 +406,9 @@ impl AppService {
         if let Some(text) = startup_notice {
             service.set_notice(text, true);
         }
+        if let Err(e) = ensure_settings_folders(&service.settings) {
+            service.set_notice(format!("Could not create download folders: {e}"), true);
+        }
 
         // Start local IPC server with a fresh per-run token.
         match ipc::ensure_ipc_token() {
@@ -542,8 +556,9 @@ impl AppService {
                 dest_dir,
                 queue_id,
                 start_now,
+                organize,
             } => {
-                let added = self.add_urls_internal(items, dest_dir, queue_id, start_now);
+                let added = self.add_urls_internal(items, dest_dir, queue_id, start_now, organize);
                 if added > 0 {
                     self.set_notice(
                         format!(
@@ -750,6 +765,10 @@ impl AppService {
                 self.finalize_idle_queues();
                 self.publish_snapshot();
             }
+            Command::ChangeDownloadFolder { id, folder } => {
+                self.change_download_folder(id, &folder);
+                self.publish_snapshot();
+            }
             Command::SetDownloadLimit { id, bytes_per_sec } => {
                 if let Some(rt) = self.runtime.get_mut(&id) {
                     if let Some(limiter) = &rt.local_limiter {
@@ -906,6 +925,7 @@ impl AppService {
         dest_dir: Option<String>,
         queue_id: Option<i64>,
         start_now: bool,
+        organize: bool,
     ) -> usize {
         let default_queue_id = self
             .queues
@@ -916,10 +936,11 @@ impl AppService {
         let qid = queue_id
             .filter(|id| self.queues.iter().any(|q| q.id == *id))
             .unwrap_or(default_queue_id);
-        let dest = dest_dir
+        let root = self.settings.default_save_dir.trim().to_string();
+        let specific_base = dest_dir
             .map(|d| d.trim().to_string())
             .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| self.settings.default_save_dir.clone());
+            .unwrap_or_else(|| root.clone());
         let mut next_pos = self
             .records
             .values()
@@ -930,7 +951,13 @@ impl AppService {
             + 1;
         let mut added = 0usize;
         for item in items {
-            let url = item.url.trim().to_string();
+            let AddUrlItem {
+                url: raw_url,
+                filename: filename_hint,
+                headers: item_headers,
+                dest_dir: item_dest_dir,
+            } = item;
+            let url = raw_url.trim().to_string();
             if url.is_empty() {
                 continue;
             }
@@ -940,8 +967,7 @@ impl AppService {
             } else {
                 DownloadKind::Http
             };
-            let filename = item
-                .filename
+            let filename = filename_hint
                 .as_deref()
                 .and_then(flit_http::sanitize_filename)
                 .unwrap_or_default();
@@ -950,17 +976,37 @@ impl AppService {
             } else {
                 filename
             };
+            let override_dir = item_dest_dir
+                .map(|d| d.trim().to_string())
+                .filter(|d| !d.is_empty());
+            let (save_dir, auto_organize) = if kind == DownloadKind::Torrent {
+                // Torrents always default to <root>\Torrents; they are never sorted by file type.
+                let dir = override_dir.unwrap_or_else(|| {
+                    PathBuf::from(&root)
+                        .join("Torrents")
+                        .to_string_lossy()
+                        .to_string()
+                });
+                (dir, false)
+            } else if let Some(dir) = override_dir {
+                (dir, false)
+            } else if organize {
+                (root.clone(), true)
+            } else {
+                (specific_base.clone(), false)
+            };
             let id = Uuid::new_v4();
             let rec = DownloadRecord {
                 id,
                 kind,
                 url: url.clone(),
                 filename,
-                save_dir: dest.clone(),
+                save_dir,
                 final_path: None,
                 queue_id: qid,
                 position: next_pos,
                 status: DownloadStatus::Queued,
+                auto_organize,
                 size: None,
                 downloaded: 0,
                 error: None,
@@ -982,7 +1028,7 @@ impl AppService {
             }
             next_pos += 1;
             let headers = if kind == DownloadKind::Http {
-                item.headers
+                item_headers
             } else {
                 Vec::new()
             };
@@ -1016,15 +1062,18 @@ impl AppService {
             || lower.starts_with("https://")
             || lower.starts_with("magnet:")
         {
+            let organize = self.settings.auto_organize;
             self.add_urls_internal(
                 vec![AddUrlItem {
                     url: target.to_string(),
                     filename: None,
                     headers: Vec::new(),
+                    dest_dir: None,
                 }],
                 None,
                 None,
                 start_now,
+                organize,
             );
         } else {
             let path = PathBuf::from(target);
@@ -1137,6 +1186,7 @@ impl AppService {
 
     fn start_http_download(&mut self, id: Uuid) {
         let now = Instant::now();
+        let settings_snapshot = self.settings.clone();
         let (request, rec_clone, cancel, local_limiter) = {
             let Some(rec) = self.records.get_mut(&id) else {
                 return;
@@ -1145,13 +1195,36 @@ impl AppService {
             if rt.active_task || rt.removed {
                 return;
             }
+            // A paused automatic-category download already has its final filename; make sure a
+            // record that never received its destination event resumes from its category folder.
+            if rec.auto_organize && rec.resume.is_some() && !rec.filename.is_empty() {
+                let resolved = resolve_download_folder(
+                    &settings_snapshot,
+                    DownloadKind::Http,
+                    &rec.filename,
+                    None,
+                )
+                .directory;
+                rec.save_dir = resolved.to_string_lossy().to_string();
+                rec.auto_organize = false;
+            }
+            let needs_resolver = rec.auto_organize && rec.resume.is_none();
+            let folder_resolver = if needs_resolver {
+                let resolver_settings = settings_snapshot.clone();
+                Some(FolderResolver::new(move |filename: &str| {
+                    resolve_download_folder(&resolver_settings, DownloadKind::Http, filename, None)
+                        .directory
+                }))
+            } else {
+                None
+            };
             rec.status = DownloadStatus::Downloading;
             rec.error = None;
             rec.started_at = Some(now_unix());
             rec.finished_at = None;
             let connections = rec
                 .connections
-                .unwrap_or(self.settings.default_connections)
+                .unwrap_or(settings_snapshot.default_connections)
                 .clamp(1, 32);
             let request = HttpRequest {
                 download_id: id,
@@ -1165,6 +1238,7 @@ impl AppService {
                 connections,
                 headers: rt.headers.clone(),
                 resume: rec.resume.clone(),
+                folder_resolver,
             };
             let cancel = CancellationToken::new();
             let local_limiter = Arc::new(RateLimiter::new(0));
@@ -1270,6 +1344,17 @@ impl AppService {
         let mut should_publish = false;
         let mut persist_record: Option<DownloadRecord> = None;
         match event {
+            DownloadEvent::Destination { dest_dir, filename } => {
+                if let Some(rec) = self.records.get_mut(&id) {
+                    rec.save_dir = dest_dir.to_string_lossy().to_string();
+                    if !filename.is_empty() {
+                        rec.filename = filename;
+                    }
+                    rec.auto_organize = false;
+                    persist_record = Some(rec.clone());
+                    should_publish = true;
+                }
+            }
             DownloadEvent::Probe(info) => {
                 let Some(rec) = self.records.get_mut(&id) else {
                     return;
@@ -1435,6 +1520,80 @@ impl AppService {
         self.pump_queues();
         self.finalize_idle_queues();
         self.publish_snapshot();
+    }
+
+    fn change_download_folder(&mut self, id: Uuid, folder: &str) {
+        let folder = folder.trim().to_string();
+        if folder.is_empty() {
+            self.set_notice("Choose a folder first.", true);
+            return;
+        }
+        let new_dir = PathBuf::from(&folder);
+        if !new_dir.is_absolute() {
+            self.set_notice("Choose a full folder path (use Browse…).", true);
+            return;
+        }
+        let Some(rec_snapshot) = self.records.get(&id).cloned() else {
+            return;
+        };
+        if rec_snapshot.status == DownloadStatus::Completed {
+            self.set_notice("Completed files cannot be moved from Flit yet.", true);
+            return;
+        }
+        let active = self
+            .runtime
+            .get(&id)
+            .map(|rt| rt.active_task || rt.torrent_slot)
+            .unwrap_or(false);
+        if active {
+            self.set_notice("Pause the download before changing its folder.", true);
+            return;
+        }
+        if rec_snapshot.kind == DownloadKind::Torrent && rec_snapshot.torrent_info_hash.is_some() {
+            self.set_notice(
+                "This torrent has already started; its folder can't be changed from here.",
+                true,
+            );
+            return;
+        }
+        if let Err(e) = std::fs::create_dir_all(&new_dir) {
+            self.set_notice(format!("Could not create folder: {e}"), true);
+            return;
+        }
+        // For a paused HTTP download move its part file so resume continues in the new folder.
+        if rec_snapshot.kind == DownloadKind::Http && !rec_snapshot.filename.is_empty() {
+            let old_dir = PathBuf::from(&rec_snapshot.save_dir);
+            let old_part = old_dir.join(format!("{}.flit.part", rec_snapshot.filename));
+            if old_part.exists() {
+                let new_part = new_dir.join(format!("{}.flit.part", rec_snapshot.filename));
+                if new_part.exists() {
+                    self.set_notice(
+                        format!(
+                            "A file named {} already exists in the new folder.",
+                            new_part.display()
+                        ),
+                        true,
+                    );
+                    return;
+                }
+                let moved = match std::fs::rename(&old_part, &new_part) {
+                    Ok(()) => Ok(()),
+                    Err(_) if old_part.exists() => std::fs::copy(&old_part, &new_part)
+                        .and_then(|_| std::fs::remove_file(&old_part)),
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = moved {
+                    self.set_notice(format!("Could not move the partial file: {e}"), true);
+                    return;
+                }
+            }
+        }
+        if let Some(rec) = self.records.get_mut(&id) {
+            rec.save_dir = new_dir.to_string_lossy().to_string();
+            rec.auto_organize = false;
+        }
+        self.persist(id);
+        self.set_notice("Download folder changed.", false);
     }
 
     fn pause_download(&mut self, id: Uuid) {
@@ -1661,7 +1820,12 @@ impl AppService {
         let save_dir = output_dir
             .map(|d| d.trim().to_string())
             .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| self.settings.default_save_dir.clone());
+            .unwrap_or_else(|| {
+                PathBuf::from(&self.settings.default_save_dir)
+                    .join("Torrents")
+                    .to_string_lossy()
+                    .to_string()
+            });
         let selected_files = match selected_files {
             Some(list) if list.is_empty() => {
                 self.set_notice("Select at least one torrent file to download.", true);
@@ -1714,6 +1878,7 @@ impl AppService {
             queue_id: qid,
             position: next_pos,
             status: DownloadStatus::Queued,
+            auto_organize: false,
             size: None,
             downloaded: 0,
             error: None,
@@ -1748,7 +1913,10 @@ impl AppService {
         let events_tx = self.events_tx.clone();
         let output_dir = output_dir.trim().to_string();
         let output_dir = if output_dir.is_empty() {
-            self.settings.default_save_dir.clone()
+            PathBuf::from(&self.settings.default_save_dir)
+                .join("Torrents")
+                .to_string_lossy()
+                .to_string()
         } else {
             output_dir
         };
@@ -2522,6 +2690,13 @@ impl AppService {
             self.set_notice(format!("Could not save settings: {e}"), true);
             return;
         }
+        if let Err(e) = ensure_settings_folders(&self.settings) {
+            self.set_notice(
+                format!("Settings saved, but a download folder could not be created: {e}"),
+                true,
+            );
+            return;
+        }
         if self.status_notice.is_none()
             || self
                 .status_notice
@@ -2578,15 +2753,18 @@ impl AppService {
                 headers.push(("User-Agent".to_string(), user_agent));
             }
         }
+        let organize = self.settings.auto_organize;
         let added = self.add_urls_internal(
             vec![AddUrlItem {
                 url,
                 filename: capture.filename,
                 headers,
+                dest_dir: None,
             }],
             None,
             None,
             true,
+            organize,
         );
         if added > 0 {
             self.pump_queues();
@@ -2622,6 +2800,14 @@ impl AppService {
         });
         self.publish_snapshot();
     }
+}
+
+/// Create the downloads root, `Torrents`, and enabled category folders when auto-organize is on.
+pub fn ensure_settings_folders(settings: &Settings) -> Result<(), String> {
+    for dir in folders_to_create(settings) {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    Ok(())
 }
 
 fn apply_checkpoint(

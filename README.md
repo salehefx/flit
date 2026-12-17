@@ -76,9 +76,19 @@ Run `dist\installer\Flit-Setup-0.1.0.exe`. It offers both modes:
 - **Install for all users** — UAC prompt, installs to `C:\Program Files\Flit`, shortcuts and uninstaller are per-machine. Install/repair/update/uninstall require administrator approval.
 - **Install for me only** — no UAC prompt, installs to `%LOCALAPPDATA%\Programs\Flit`, shortcuts and uninstaller are per-user.
 
-In both modes the directory page is hidden so the install location is predictable. Flit itself always runs as
-a normal user; your database/config/logs stay under `%LOCALAPPDATA%\Flit`. The **Start with Windows** installer
-task writes the startup entry for the user running the installer (`HKCU\...\Run`).
+Both modes show a **Select Destination Location** page so you can keep the default or browse to another program
+folder. Choosing “Install for me only” and pointing at a protected folder such as `Program Files` is blocked with
+a clear message instead of failing with an access-denied error.
+
+After the program folder, a **Choose download folder** page lets you browse to where Flit should save files
+(default `%USERPROFILE%\Downloads\Flit`). Setup creates that root plus `Torrents` and the category folders
+(`Video`, `Music`, `Compressed`, `Images`, `Documents`, `Programs`, `Other`) and writes initial settings for the
+installing user; existing Flit settings are never overwritten on reinstall/upgrade. Silent installs accept
+`/DOWNLOADDIR=<folder>`.
+
+Flit itself always runs as a normal user; your database/config/logs stay under `%LOCALAPPDATA%\Flit`. The
+**Start with Windows** installer task writes the startup entry for the user running the installer
+(`HKCU\...\Run`).
 
 - Adds Start Menu shortcuts, an optional Desktop shortcut, and an uninstaller.
 - Offers **Start Flit when Windows starts (minimized to the tray)** as an installer task (checked
@@ -99,15 +109,22 @@ stay together, and the portable folder still keeps its database/config/logs in
 
 ### Adding downloads
 
-- **+ Add URL** — one HTTP/HTTPS/magnet link. Choose a queue, and use *Download Now* or
+- **+ Add URL** — one HTTP/HTTPS/magnet link. **Save to** defaults to *Automatic by category*
+  and shows the resolved folder (for a magnet, the `Torrents` folder). Choose *Specific folder* to
+  browse to a different destination for that download. Choose a queue, then *Download Now* or
   *Download Later*.
 - **Add Links** — opens a picker that reads the clipboard once. Paste a list of links (for
   example from a site's *Copy all links* button), click **Find Links**, let Flit check names
   and sizes, then tick the files you want and click **Download Selected** or **Download Later**.
-  Checkboxes support Shift-click ranges, filtering by text/type, *Select all filtered* and
-  *Select none*. There is no background clipboard watcher.
+  Each row shows its **Folder** (auto category, `Torrents`, or an override). *Save to* can be
+  *Automatic by category* or a *Specific folder* (with **Browse…**); for selected rows use
+  **Set category**, **Choose folder…** to override their folder, or **Clear override** to return
+  to automatic rules. Checkboxes support Shift-click ranges, filtering by text/type, *Select all
+  filtered* and *Select none*. There is no background clipboard watcher.
 - **Add Torrent** — paste a magnet link, a `.torrent` URL, or a local `.torrent` path (or drop a
-  `.torrent` file onto the window), click **Fetch File List**, tick files, then download.
+  `.torrent` file onto the window), click **Fetch File List**, tick files, then download. Save
+  location defaults to `<downloads root>\Torrents`; use **Browse…** for a different folder or
+  **Default Torrents** to reset.
 - Command line / shortcuts: `flit.exe <URL|magnet|file.torrent>` hands the link to the running
   instance (or starts Flit), and `flit.exe --tray` starts hidden in the notification area.
 
@@ -119,7 +136,9 @@ stay together, and the portable folder still keeps its database/config/logs in
 - Double-click a completed row to open it; double-click a running row for details. Right-click
   for Details, Open file/folder, Pause/Resume, Copy source URL, Remove, or Delete with file.
 - Details show HTTP connection/segment progress and torrent state (ratio, uploaded bytes,
-  selected files), plus a per-download speed limit in KB/s (0 = unlimited).
+  selected files), a per-download speed limit in KB/s (0 = unlimited), and **Change folder…** for
+  queued/paused downloads (paused HTTP downloads move their part file too). Completed files and
+  torrents that have already started cannot be moved from Flit yet.
 - Closing the window hides to the tray while Flit keeps running. Choose **Exit** from the tray
   (or use the window close only when close-to-tray is disabled) to actually quit. The tray menu
   has Open Flit, Pause all, Resume all, and Exit.
@@ -143,9 +162,38 @@ downloads). Right side: **Schedule** and **Files in queue**.
   skipped to keep the PC on.
 - v0.1 does **not** wake a sleeping PC and does not register Windows Task Scheduler tasks.
 
+### Download folders and categories
+
+Settings → **Downloads root folder** has a **Browse…** button and a checkbox to sort normal
+downloads into category folders by file type. Default categories and folders:
+
+| Category | Folder | Extensions |
+|---|---|---|
+| Video | `Video` | mkv, mp4, avi, mov, webm, m4v, wmv, flv, ts, mpg, mpeg, 3gp |
+| Music | `Music` | mp3, flac, wav, m4a, ogg, aac, opus, wma |
+| Compressed | `Compressed` | zip, rar, 7z, tar, gz, bz2, xz, zst |
+| Images | `Images` | jpg, jpeg, png, gif, webp, bmp, svg, tiff, tif, heic |
+| Documents | `Documents` | pdf, doc, docx, txt, rtf, odt, xls, xlsx, ppt, pptx, csv, epub, mobi |
+| Programs | `Programs` | exe, msi, msix, appx, bat, cmd, ps1 |
+| Other | `Other` | unmatched files |
+
+- Category names, folder names, extension lists and enabled state are editable; custom categories
+  can be added and removed, and **Reset categories** restores the defaults. Extensions must be
+  unique across enabled categories.
+- Unmatched files go to the enabled `Other` folder, or directly to the downloads root if `Other`
+  is disabled/removed.
+- **Torrents are never sorted by type:** they always default to `<downloads root>\Torrents`.
+- Classification happens using the final filename (resolved from the server/torrent metadata)
+  before the file is created, so files land in the correct folder from the start.
+- Changing category settings affects new downloads only; existing files are not moved.
+- Every add dialog has a **Browse…** folder picker: Add URL, Add Links, Add Torrent, and Settings.
+- Existing settings from older builds keep their old download folder and start with autosort off
+  until enabled; fresh installs default to `%USERPROFILE%\Downloads\Flit` with autosort on.
+
 ### Torrents
 
-- Magnet links and `.torrent` files are downloaded with an embedded `librqbit` engine.
+- Magnet links and `.torrent` files are downloaded with an embedded `librqbit` engine. Torrents
+  default to the `Torrents` folder under the downloads root.
 - **Stop seeding when complete** is the default. In Settings you can enable seeding with a share
   ratio limit and/or a time limit. A completed torrent frees its queue slot; seeding (if enabled)
   continues independently, and a scheduled shutdown/sleep/exit will stop seeding.
@@ -207,7 +255,9 @@ without it.
 | Logs | `%LOCALAPPDATA%\Flit\logs\flit.<date>.log` |
 | Torrent engine data / saved `.torrent` inputs | `%LOCALAPPDATA%\Flit\torrents\` |
 | Local IPC token | `%LOCALAPPDATA%\Flit\ipc.token` (regenerated each run) |
-| Default download folder | `%USERPROFILE%\Downloads` (editable in Settings / add dialogs) |
+| Default downloads root | `%USERPROFILE%\Downloads\Flit` (chosen on the installer's download-folder page; editable with Browse in Settings / add dialogs) |
+| Category folders | `<root>\Video`, `Music`, `Compressed`, `Images`, `Documents`, `Programs`, `Other` |
+| Torrents folder | `<root>\Torrents` (always the default for torrents) |
 
 Settings changed in the UI are saved to `config.toml`. Proxy authentication, per-site logins and
 full browser profiles are not implemented in v0.1.

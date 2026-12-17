@@ -6,8 +6,8 @@ pub mod limiter;
 pub mod probe;
 
 pub use engine::{
-    build_client, run_download, DownloadEvent, HttpOutcome, HttpRequest, ProgressSnapshot,
-    SegmentProgress,
+    build_client, run_download, DownloadEvent, FolderResolver, HttpOutcome, HttpRequest,
+    ProgressSnapshot, SegmentProgress,
 };
 pub use error::HttpError;
 pub use limiter::RateLimiter;

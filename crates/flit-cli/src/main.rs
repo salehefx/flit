@@ -144,6 +144,7 @@ async fn download_and_persist(
             event = rx.recv() => {
                 let Some(event) = event else { continue; };
                 match event {
+                    DownloadEvent::Destination { .. } => {}
                     DownloadEvent::Probe(info) => {
                         println!("File: {} ({})", info.filename, format_size_opt(info.total_size));
                         record.filename = info.filename.clone();
@@ -303,6 +304,7 @@ async fn cmd_get(args: &[String]) -> Result<i32, String> {
         queue_id: queue.id,
         position,
         status: DownloadStatus::Downloading,
+        auto_organize: false,
         size: None,
         downloaded: 0,
         error: None,
@@ -325,6 +327,7 @@ async fn cmd_get(args: &[String]) -> Result<i32, String> {
         connections: connections.clamp(1, 32),
         headers: Vec::new(),
         resume: None,
+        folder_resolver: None,
     };
     let status = download_and_persist(&store, record.clone(), req, limit_bps).await?;
     Ok(if status == DownloadStatus::Completed {
@@ -401,6 +404,7 @@ async fn cmd_resume(args: &[String]) -> Result<i32, String> {
         connections,
         headers: Vec::new(),
         resume: Some(resume),
+        folder_resolver: None,
     };
     let status = download_and_persist(&store, record.clone(), req, limit_bps).await?;
     Ok(if status == DownloadStatus::Completed {

@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::categories::{default_categories, CategoryRule};
 use crate::paths::default_download_dir;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -26,7 +27,14 @@ impl ThemePreference {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Root folder for downloads (category folders are created inside it).
     pub default_save_dir: String,
+    /// Sort normal HTTP(S) downloads into category folders by extension. Torrents always default
+    /// to `<root>\Torrents` and are not sorted by category.
+    pub auto_organize: bool,
+    /// Category folder rules for normal downloads.
+    #[serde(default = "default_categories")]
+    pub categories: Vec<CategoryRule>,
     pub default_connections: u32,
     pub max_concurrent: u32,
     pub close_to_tray: bool,
@@ -50,6 +58,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             default_save_dir: default_download_dir().to_string_lossy().to_string(),
+            auto_organize: true,
+            categories: default_categories(),
             default_connections: 8,
             max_concurrent: 4,
             close_to_tray: true,
@@ -71,7 +81,18 @@ impl Default for Settings {
 impl Settings {
     pub fn load(path: &std::path::Path) -> Self {
         match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).unwrap_or_default(),
+            Ok(text) => {
+                // Settings saved by builds before category sorting existed keep their old folder
+                // and start with sorting off until the user enables it. Fresh configs default on.
+                let had_auto_organize = text
+                    .lines()
+                    .any(|line| line.trim_start().starts_with("auto_organize"));
+                let mut settings: Settings = toml::from_str(&text).unwrap_or_default();
+                if !had_auto_organize {
+                    settings.auto_organize = false;
+                }
+                settings
+            }
             Err(_) => Self::default(),
         }
     }

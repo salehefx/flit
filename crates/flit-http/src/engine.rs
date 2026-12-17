@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,15 +34,40 @@ pub fn build_client() -> reqwest::Result<Client> {
         .build()
 }
 
+/// Resolves the destination directory from the final filename. Used by the app to sort new
+/// normal downloads into category folders without teaching the HTTP engine about categories.
+#[derive(Clone)]
+pub struct FolderResolver(Arc<dyn Fn(&str) -> PathBuf + Send + Sync>);
+
+impl FolderResolver {
+    pub fn new(resolve: impl Fn(&str) -> PathBuf + Send + Sync + 'static) -> Self {
+        Self(Arc::new(resolve))
+    }
+
+    pub fn resolve(&self, filename: &str) -> PathBuf {
+        (self.0)(filename)
+    }
+}
+
+impl fmt::Debug for FolderResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FolderResolver(..)")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HttpRequest {
     pub download_id: uuid::Uuid,
     pub url: String,
+    /// Destination folder, or the root placeholder when `folder_resolver` is used for fresh
+    /// downloads.
     pub dest_dir: PathBuf,
     pub filename_override: Option<String>,
     pub connections: u32,
     pub headers: Vec<(String, String)>,
     pub resume: Option<HttpResume>,
+    /// Only consulted for fresh downloads; resume uses the already stored `dest_dir`.
+    pub folder_resolver: Option<FolderResolver>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +88,11 @@ pub struct ProgressSnapshot {
 
 #[derive(Debug, Clone)]
 pub enum DownloadEvent {
+    /// Final destination directory chosen for a fresh download (after applying a folder resolver).
+    Destination {
+        dest_dir: PathBuf,
+        filename: String,
+    },
     Probe(ProbeInfo),
     Progress(ProgressSnapshot),
     Checkpoint(CheckpointData),
@@ -525,6 +556,7 @@ struct Prepared {
     probe: ProbeInfo,
     new_download: bool,
     segments: Vec<SegmentState>,
+    dest_dir: PathBuf,
     final_path: PathBuf,
     part_path: PathBuf,
 }
@@ -549,12 +581,14 @@ async fn prepare_download(
         let mut probe = resume.probe;
         let final_name = resolve_filename(req.filename_override.as_deref(), &probe.filename);
         probe.filename = final_name.clone();
-        let final_path = req.dest_dir.join(&final_name);
-        let part_path = req.dest_dir.join(format!("{final_name}.flit.part"));
+        let dest_dir = req.dest_dir.clone();
+        let final_path = dest_dir.join(&final_name);
+        let part_path = dest_dir.join(format!("{final_name}.flit.part"));
         return Ok(Prepared {
             probe,
             new_download: false,
             segments: resume.segments,
+            dest_dir,
             final_path,
             part_path,
         });
@@ -566,11 +600,15 @@ async fn prepare_download(
     };
 
     let candidate = resolve_filename(req.filename_override.as_deref(), &probe.filename);
-    std::fs::create_dir_all(&req.dest_dir).map_err(|e| (HttpError::Io(e.to_string()), None))?;
-    let final_name = unique_filename(&req.dest_dir, &candidate);
+    let dest_dir = match &req.folder_resolver {
+        Some(resolver) => resolver.resolve(&candidate),
+        None => req.dest_dir.clone(),
+    };
+    std::fs::create_dir_all(&dest_dir).map_err(|e| (HttpError::Io(e.to_string()), None))?;
+    let final_name = unique_filename(&dest_dir, &candidate);
     probe.filename = final_name;
-    let final_path = req.dest_dir.join(&probe.filename);
-    let part_path = req.dest_dir.join(format!("{}.flit.part", probe.filename));
+    let final_path = dest_dir.join(&probe.filename);
+    let part_path = dest_dir.join(format!("{}.flit.part", probe.filename));
 
     let segments = if probe.resumable {
         match probe.total_size {
@@ -585,6 +623,7 @@ async fn prepare_download(
         probe,
         new_download: true,
         segments,
+        dest_dir,
         final_path,
         part_path,
     })
@@ -615,6 +654,13 @@ pub async fn run_download(
             }
         }
     };
+    emit(
+        &events,
+        DownloadEvent::Destination {
+            dest_dir: prepared.dest_dir.clone(),
+            filename: prepared.probe.filename.clone(),
+        },
+    );
     emit(&events, DownloadEvent::Probe(prepared.probe.clone()));
 
     let part_path = prepared.part_path.clone();

@@ -31,6 +31,7 @@ fn request(url: String, dest_dir: PathBuf) -> HttpRequest {
         connections: 4,
         headers: Vec::new(),
         resume: None,
+        folder_resolver: None,
     }
 }
 

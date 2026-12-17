@@ -16,7 +16,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use thiserror::Error;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -101,6 +101,7 @@ impl Store {
                     queue_id INTEGER NOT NULL REFERENCES queues(id),
                     position INTEGER NOT NULL DEFAULT 0,
                     status TEXT NOT NULL,
+                    auto_organize INTEGER NOT NULL DEFAULT 0,
                     size INTEGER,
                     downloaded INTEGER NOT NULL DEFAULT 0,
                     error TEXT,
@@ -130,6 +131,15 @@ impl Store {
                 );
                 CREATE INDEX IF NOT EXISTS idx_schedules_queue ON schedules(queue_id);
                 "#,
+            )?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
+        }
+        if version == 1 {
+            let tx = self.conn.transaction()?;
+            tx.execute(
+                "ALTER TABLE downloads ADD COLUMN auto_organize INTEGER NOT NULL DEFAULT 0",
+                [],
             )?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
@@ -287,9 +297,9 @@ impl Store {
         self.conn.execute(
             r#"INSERT INTO downloads(
                 id, kind, url, filename, save_dir, final_path, queue_id, position, status,
-                size, downloaded, error, resume_json, torrent_info_hash, torrent_selected_files_json,
-                connections, added_at, started_at, finished_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)"#,
+                auto_organize, size, downloaded, error, resume_json, torrent_info_hash,
+                torrent_selected_files_json, connections, added_at, started_at, finished_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)"#,
             params![
                 d.id.to_string(),
                 d.kind.as_str(),
@@ -300,6 +310,7 @@ impl Store {
                 d.queue_id,
                 d.position,
                 d.status.as_str(),
+                d.auto_organize as i64,
                 opt_u64_to_i64(d.size),
                 u64_to_i64(d.downloaded),
                 d.error,
@@ -319,10 +330,10 @@ impl Store {
         let changed = self.conn.execute(
             r#"UPDATE downloads SET
                 kind = ?2, url = ?3, filename = ?4, save_dir = ?5, final_path = ?6,
-                queue_id = ?7, position = ?8, status = ?9, size = ?10, downloaded = ?11,
-                error = ?12, resume_json = ?13, torrent_info_hash = ?14,
-                torrent_selected_files_json = ?15, connections = ?16, added_at = ?17,
-                started_at = ?18, finished_at = ?19
+                queue_id = ?7, position = ?8, status = ?9, auto_organize = ?10, size = ?11,
+                downloaded = ?12, error = ?13, resume_json = ?14, torrent_info_hash = ?15,
+                torrent_selected_files_json = ?16, connections = ?17, added_at = ?18,
+                started_at = ?19, finished_at = ?20
                WHERE id = ?1"#,
             params![
                 d.id.to_string(),
@@ -334,6 +345,7 @@ impl Store {
                 d.queue_id,
                 d.position,
                 d.status.as_str(),
+                d.auto_organize as i64,
                 opt_u64_to_i64(d.size),
                 u64_to_i64(d.downloaded),
                 d.error,
@@ -462,8 +474,8 @@ impl Store {
 }
 
 const DOWNLOAD_SELECT: &str = r#"SELECT id, kind, url, filename, save_dir, final_path, queue_id, position, status,
-    size, downloaded, error, resume_json, torrent_info_hash, torrent_selected_files_json, connections,
-    added_at, started_at, finished_at FROM downloads"#;
+    auto_organize, size, downloaded, error, resume_json, torrent_info_hash, torrent_selected_files_json,
+    connections, added_at, started_at, finished_at FROM downloads"#;
 
 fn map_queue(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueueRecord> {
     Ok(QueueRecord {
@@ -537,10 +549,10 @@ fn map_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
             Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
         )
     })?;
-    let selected_json: Option<String> = row.get(14)?;
+    let selected_json: Option<String> = row.get(15)?;
     let torrent_selected_files = match selected_json {
         Some(text) => Some(serde_json::from_str::<Vec<usize>>(&text).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(14, rusqlite::types::Type::Text, Box::new(e))
+            rusqlite::Error::FromSqlConversionFailure(15, rusqlite::types::Type::Text, Box::new(e))
         })?),
         None => None,
     };
@@ -554,16 +566,17 @@ fn map_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
         queue_id: row.get(6)?,
         position: row.get(7)?,
         status,
-        size: row.get::<_, Option<i64>>(9)?.map(from_i64_u64),
-        downloaded: from_i64_u64(row.get::<_, i64>(10)?),
-        error: row.get(11)?,
-        resume: resume_from_json(row.get(12)?)?,
-        torrent_info_hash: row.get(13)?,
+        auto_organize: row.get::<_, i64>(9)? != 0,
+        size: row.get::<_, Option<i64>>(10)?.map(from_i64_u64),
+        downloaded: from_i64_u64(row.get::<_, i64>(11)?),
+        error: row.get(12)?,
+        resume: resume_from_json(row.get(13)?)?,
+        torrent_info_hash: row.get(14)?,
         torrent_selected_files,
-        connections: row.get::<_, Option<i64>>(15)?.map(|c| c.max(1) as u32),
-        added_at: row.get(16)?,
-        started_at: row.get(17)?,
-        finished_at: row.get(18)?,
+        connections: row.get::<_, Option<i64>>(16)?.map(|c| c.max(1) as u32),
+        added_at: row.get(17)?,
+        started_at: row.get(18)?,
+        finished_at: row.get(19)?,
     })
 }
 
@@ -708,6 +721,7 @@ mod tests {
             queue_id,
             position: 1,
             status: DownloadStatus::Queued,
+            auto_organize: false,
             size: None,
             downloaded: 0,
             error: None,

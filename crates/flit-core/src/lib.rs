@@ -1,9 +1,11 @@
 //! Shared domain types for Flit.
 
+pub mod categories;
 pub mod paths;
 pub mod settings;
 pub mod types;
 
+pub use categories::*;
 pub use settings::{Settings, ThemePreference};
 pub use types::*;
 

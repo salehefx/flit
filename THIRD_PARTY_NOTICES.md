@@ -17,6 +17,9 @@ notices are reproduced here and in the distributed package metadata.
 | windows-sys | MIT OR Apache-2.0 | Windows platform APIs |
 | arboard | MIT OR Apache-2.0 | Clipboard access |
 | open | MIT | Opening files/folders with the system handler |
+| rfd | MIT | Native Windows folder picker dialogs |
+| image | MIT OR Apache-2.0 | Decoding the embedded Flit logo PNGs |
+| winresource | MIT | Embedding the Flit icon and version info in the Windows executables |
 
 `librqbit` is Copyright Igor Katson and licensed under the Apache License, Version 2.0.
 

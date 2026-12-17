@@ -295,6 +295,17 @@ function basenameFromPath(filePath) {
   return null;
 }
 
+function newRequestId() {
+  try {
+    if (globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function') {
+      return globalThis.crypto.randomUUID();
+    }
+  } catch (_) {
+    // Fall through to the time/random fallback.
+  }
+  return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
 /**
  * chrome.downloads.onCreated handler.
  *
@@ -325,19 +336,24 @@ async function handleDownloadCreated(item) {
       ? item.totalBytes
       : null;
 
-    const response = await sendToHost(
-      {
-        type: 'capture_download',
-        url,
-        filename: basenameFromPath(item.filename),
-        referrer: item.referrer || null,
-        cookies,
-        user_agent: getUserAgent(),
-        mime: item.mime || null,
-        total_bytes: totalBytes
-      },
-      CAPTURE_TIMEOUT_MS
-    );
+    const requestId = newRequestId();
+    const captureMessage = {
+      type: 'capture_download',
+      request_id: requestId,
+      url,
+      filename: basenameFromPath(item.filename),
+      referrer: item.referrer || null,
+      cookies,
+      user_agent: getUserAgent(),
+      mime: item.mime || null,
+      total_bytes: totalBytes
+    };
+    let response = await sendToHost(captureMessage, CAPTURE_TIMEOUT_MS);
+    // Retrying the same request id is idempotent in Flit; it reconciles the case where
+    // Flit accepted the first request after the reply timed out.
+    if (!isAccepted(response) && response && response.reason === 'app_timeout') {
+      response = await sendToHost(captureMessage, CAPTURE_TIMEOUT_MS);
+    }
 
     if (!isAccepted(response)) return;
 
@@ -372,19 +388,21 @@ async function handleManualHandoff(targetUrl, referrer) {
 
   try {
     const cookies = await getCookieHeader(targetUrl);
-    const response = await sendToHost(
-      {
-        type: 'capture_download',
-        url: targetUrl,
-        filename: null,
-        referrer: referrer || null,
-        cookies,
-        user_agent: getUserAgent(),
-        mime: null,
-        total_bytes: null
-      },
-      CAPTURE_TIMEOUT_MS
-    );
+    const captureMessage = {
+      type: 'capture_download',
+      request_id: newRequestId(),
+      url: targetUrl,
+      filename: null,
+      referrer: referrer || null,
+      cookies,
+      user_agent: getUserAgent(),
+      mime: null,
+      total_bytes: null
+    };
+    let response = await sendToHost(captureMessage, CAPTURE_TIMEOUT_MS);
+    if (!isAccepted(response) && response && response.reason === 'app_timeout') {
+      response = await sendToHost(captureMessage, CAPTURE_TIMEOUT_MS);
+    }
 
     if (isAccepted(response)) {
       void flashBadge('\u2713', BADGE_COLORS.success);

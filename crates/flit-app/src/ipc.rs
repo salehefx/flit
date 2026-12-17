@@ -16,7 +16,10 @@ pub enum IpcRequest {
     Ping,
     CaptureDownload(flit_core::BrowserCapture),
     CollectLinks(flit_core::BrowserCollectedLinks),
-    OpenInApp(Option<String>),
+    OpenInApp {
+        target: Option<String>,
+        request_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,14 +65,20 @@ pub fn parse_browser_request(value: &Value) -> Result<IpcRequest, String> {
                 .map(IpcRequest::CollectLinks)
                 .map_err(|e| format!("invalid collect_links: {e}"))
         }
-        "open_in_app" => Ok(IpcRequest::OpenInApp(
-            value
+        "open_in_app" => Ok(IpcRequest::OpenInApp {
+            target: value
                 .get("target")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
-        )),
+            request_id: value
+                .get("request_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        }),
         other => Err(format!("unknown request type: {other}")),
     }
 }
@@ -267,7 +276,7 @@ pub async fn is_primary_running() -> bool {
 }
 
 #[cfg(windows)]
-pub async fn try_forward_to_running(target: Option<String>) -> bool {
+pub async fn try_forward_to_running(target: Option<String>, request_id: Option<String>) -> bool {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::windows::named_pipe::ClientOptions;
 
@@ -279,7 +288,7 @@ pub async fn try_forward_to_running(target: Option<String>) -> bool {
         let (read_half, mut write_half) = tokio::io::split(stream);
         let request = serde_json::json!({
             "token": token,
-            "request": { "type": "open_in_app", "target": target }
+            "request": { "type": "open_in_app", "target": target, "request_id": request_id }
         });
         let mut payload = request.to_string();
         payload.push('\n');
@@ -305,7 +314,7 @@ pub async fn try_forward_to_running(target: Option<String>) -> bool {
 }
 
 #[cfg(not(windows))]
-pub async fn try_forward_to_running(_target: Option<String>) -> bool {
+pub async fn try_forward_to_running(_target: Option<String>, _request_id: Option<String>) -> bool {
     false
 }
 
@@ -331,6 +340,14 @@ pub fn pinned_extension_id() -> &'static str {
 
 fn valid_extension_id(id: &str) -> bool {
     id.len() == 32 && id.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// Register the native host using the optional extra extension ID configured in Flit settings.
+pub fn register_native_host_configured() -> Result<String, String> {
+    let settings = flit_core::Settings::load(&paths::config_path());
+    let extra = settings.browser_extension_id.trim();
+    let extra = if extra.is_empty() { None } else { Some(extra) };
+    register_native_host(extra)
 }
 
 /// Create the native host manifest and register it for Chrome and Brave (plus Chromium/Edge).

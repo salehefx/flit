@@ -66,9 +66,6 @@ Name: "{group}\Uninstall Flit"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Flit"; Filename: "{app}\flit.exe"; Tasks: desktopicon
 
 [Registry]
-; Optional startup task. The in-app Settings toggle writes the same per-user value.
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Flit"; ValueData: """{app}\flit.exe"" --tray"; Tasks: startup; Flags: uninsdeletevalue
-
 ; Remove native-messaging host registrations on uninstall. These keys are created by
 ; Flit's Settings > Register browser host button when the user sets up the extension.
 Root: HKCU; Subkey: "Software\Google\Chrome\NativeMessagingHosts\com.flit.host"; ValueType: none; Flags: uninsdeletekey
@@ -77,9 +74,10 @@ Root: HKCU; Subkey: "Software\Chromium\NativeMessagingHosts\com.flit.host"; Valu
 Root: HKCU; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\com.flit.host"; ValueType: none; Flags: uninsdeletekey
 
 [Run]
-Filename: "{app}\flit.exe"; Parameters: "--init-defaults --download-dir ""{code:GetDownloadDir}"""; Flags: runhidden waituntilterminated runasoriginaluser; Check: ShouldInitDefaults; StatusMsg: "Creating your download folders..."
-Filename: "{app}\flit.exe"; Parameters: "--register-browser-host"; Flags: runhidden waituntilterminated runasoriginaluser; StatusMsg: "Registering browser extension helper..."
 Filename: "{app}\flit.exe"; Description: "{cm:LaunchProgram,Flit}"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{sys}\reg.exe"; Parameters: "delete ""HKCU\Software\Microsoft\Windows\CurrentVersion\Run"" /v ""Flit"" /f"; Flags: runhidden; RunOnceId: "FlitRemoveStartup"
 
 [UninstallDelete]
 ; Remove the native-host manifest written by Flit. User data (downloads database, config, logs)
@@ -89,10 +87,51 @@ Type: filesandordirs; Name: "{localappdata}\Flit\native-host"
 [Code]
 var
   DownloadDirPage: TInputDirWizardPage;
+  HelperWarnings: String;
 
 function ShouldInitDefaults(): Boolean;
 begin
   Result := (not IsAdminInstallMode) or (ExpandConstant('{param:DOWNLOADDIR|}') <> '');
+end;
+
+procedure AddHelperWarning(const Msg: String);
+begin
+  Log('Warning: ' + Msg);
+  if HelperWarnings <> '' then
+    HelperWarnings := HelperWarnings + #13#10 + Msg
+  else
+    HelperWarnings := Msg;
+end;
+
+function RunFlitHelper(const Params, StatusMsg: String): Boolean;
+var
+  ResultCode: Integer;
+  Started: Boolean;
+begin
+  Result := True;
+  if WizardForm <> nil then
+    WizardForm.StatusLabel.Caption := StatusMsg;
+  ResultCode := -1;
+  Started := False;
+  try
+    Started := ExecAsOriginalUser(ExpandConstant('{app}\flit.exe'), Params,
+      ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  except
+    Log('ExecAsOriginalUser raised an exception for flit.exe ' + Params);
+    Started := False;
+  end;
+  if not Started then
+  begin
+    AddHelperWarning('Could not start flit.exe ' + Params + '.');
+    Result := False;
+  end
+  else if ResultCode <> 0 then
+  begin
+    AddHelperWarning('flit.exe ' + Params + ' failed with exit code ' + IntToStr(ResultCode) + '.');
+    Result := False;
+  end
+  else
+    Log('flit.exe ' + Params + ' succeeded.');
 end;
 
 function GetDefaultDownloadDir(): String;
@@ -134,6 +173,41 @@ begin
     Result := GetDefaultDownloadDir();
 end;
 
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Params: String;
+  Failed: Boolean;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    HelperWarnings := '';
+    Failed := False;
+    if ShouldInitDefaults() then
+    begin
+      Params := '--init-defaults --download-dir ' + AddQuotes(GetDownloadDir(''));
+      if not RunFlitHelper(Params, 'Creating your download folders...') then
+        Failed := True;
+    end;
+    if not RunFlitHelper('--register-browser-host', 'Registering browser extension helper...') then
+      Failed := True;
+    if WizardIsTaskSelected('startup') then
+    begin
+      if not RunFlitHelper('--set-startup', 'Adding Flit to Windows startup...') then
+        Failed := True;
+    end;
+    if Failed then
+    begin
+      Log('Setup finished, but one or more helper steps failed:' + #13#10 + HelperWarnings);
+      if not WizardSilent then
+        MsgBox('Flit was installed, but one or more setup steps did not complete:' + #13#10#13#10 +
+               HelperWarnings + #13#10#13#10 +
+               'You can retry browser host registration from Flit Settings, or run the helper ' +
+               'from the installed folder.',
+               mbInformation, MB_OK);
+    end;
+  end;
+end;
+
 function IsWithinDir(const Dir, Base: String): Boolean;
 begin
   Result := (Dir = Base) or
@@ -142,8 +216,9 @@ end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
 var
-  Dir, Pf, Pf86, WinDir, Target, Probe, Stamp: String;
-  Existed: Boolean;
+  Dir, Parent, Pf, Pf86, WinDir, Target, Probe, Stamp: String;
+  NewDirs: array[0..63] of String;
+  NewDirCount, I: Integer;
 begin
   Result := True;
   if CurPageID = wpSelectDir then
@@ -182,18 +257,39 @@ begin
       Exit;
     end;
     // Probe writability with a temporary subfolder and clean up; real creation is left to
-    // --init-defaults / first launch so cancelling Setup leaves no folders behind.
-    Existed := DirExists(Target);
+    // --init-defaults / first launch so cancelling Setup leaves no folders behind. Record
+    // which ancestor directories did not exist beforehand so all newly created folders can be
+    // removed bottom-up, and only those.
+    NewDirCount := 0;
+    Dir := Target;
+    while (Length(Dir) > 1) and (Copy(Dir, Length(Dir), 1) = '\') and
+          not ((Length(Dir) = 3) and (Dir[2] = ':')) do
+      Delete(Dir, Length(Dir), 1);
+    while (Dir <> '') and not DirExists(Dir) do
+    begin
+      if NewDirCount < 64 then
+      begin
+        NewDirs[NewDirCount] := Dir;
+        NewDirCount := NewDirCount + 1;
+      end;
+      Parent := ExtractFileDir(Dir);
+      if (Parent = '') or (Parent = Dir) then
+        Break;
+      Dir := Parent;
+    end;
     Stamp := GetDateTimeString('yyyymmddhhnnss', #0, #0);
     Probe := AddBackslash(Target) + '.flit-setup-probe-' + Stamp;
     if not ForceDirectories(Probe) then
     begin
+      RemoveDir(Probe);
+      for I := 0 to NewDirCount - 1 do
+        RemoveDir(NewDirs[I]);
       MsgBox('Setup could not write to that download folder. Choose another folder.', mbError, MB_OK);
       Result := False;
       Exit;
     end;
     RemoveDir(Probe);
-    if not Existed then
-      RemoveDir(Target);
+    for I := 0 to NewDirCount - 1 do
+      RemoveDir(NewDirs[I]);
   end;
 end;

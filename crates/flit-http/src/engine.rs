@@ -1,12 +1,15 @@
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use flit_core::{CheckpointData, HttpResume, ProbeInfo, SegmentState};
+use flit_core::{
+    numbered_filename, rename_no_replace, rename_replace, CheckpointData, ConflictResolution,
+    HttpResume, ProbeInfo, SegmentState,
+};
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE};
 use reqwest::Client;
 use tokio::sync::mpsc;
@@ -17,7 +20,7 @@ use crate::error::{is_disk_full, is_transient_status, HttpError};
 use crate::limiter::RateLimiter;
 use crate::probe::{
     get_request, header_string, parse_content_range, probe_url, resolve_filename, sleep_or_cancel,
-    unique_filename, READ_TIMEOUT, REQUEST_TIMEOUT,
+    READ_TIMEOUT, REQUEST_TIMEOUT,
 };
 
 pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
@@ -65,6 +68,7 @@ pub struct HttpRequest {
     pub filename_override: Option<String>,
     pub connections: u32,
     pub headers: Vec<(String, String)>,
+    pub conflict_resolution: ConflictResolution,
     pub resume: Option<HttpResume>,
     /// Only consulted for fresh downloads; resume uses the already stored `dest_dir`.
     pub folder_resolver: Option<FolderResolver>,
@@ -108,6 +112,17 @@ pub enum HttpOutcome {
     Paused {
         checkpoint: CheckpointData,
         probe: Option<ProbeInfo>,
+    },
+    /// An existing destination file needs a user decision between overwrite and keep-both.
+    /// When `complete` is false, no work has been started for a fresh download (no part file
+    /// exists) or the existing part was left untouched for a resume. When `complete` is true,
+    /// all bytes are in `part_path` and the service can move it directly after the decision.
+    NeedsDecision {
+        final_path: PathBuf,
+        part_path: PathBuf,
+        complete: bool,
+        probe: ProbeInfo,
+        checkpoint: CheckpointData,
     },
     Failed {
         error: HttpError,
@@ -559,6 +574,36 @@ struct Prepared {
     dest_dir: PathBuf,
     final_path: PathBuf,
     part_path: PathBuf,
+    /// Unnumbered desired filename, kept for further `KeepBoth` retries at finalization.
+    base_filename: String,
+    /// Atomically reserved part-file handle for fresh downloads.
+    reserved_file: Option<File>,
+    /// `Some(checkpoint)` when an existing final file requires an `Ask` decision before work.
+    pending_conflict: Option<CheckpointData>,
+}
+
+async fn reserve_part_file(
+    part_path: PathBuf,
+    resumable: bool,
+    total: u64,
+) -> Result<File, std::io::Error> {
+    tokio::task::spawn_blocking(move || -> std::io::Result<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&part_path)?;
+        if resumable && total > 0 {
+            if let Err(e) = file.set_len(total) {
+                drop(file);
+                let _ = std::fs::remove_file(&part_path);
+                return Err(e);
+            }
+        }
+        Ok(file)
+    })
+    .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
 }
 
 #[allow(clippy::result_large_err)]
@@ -584,13 +629,28 @@ async fn prepare_download(
         let dest_dir = req.dest_dir.clone();
         let final_path = dest_dir.join(&final_name);
         let part_path = dest_dir.join(format!("{final_name}.flit.part"));
+        let segments = resume.segments;
+        let checkpoint = CheckpointData::from_segments(
+            segments.clone(),
+            probe.total_size,
+            probe.resumable && !segments.is_empty(),
+        );
+        let pending_conflict =
+            if final_path.exists() && req.conflict_resolution == ConflictResolution::Ask {
+                Some(checkpoint)
+            } else {
+                None
+            };
         return Ok(Prepared {
             probe,
             new_download: false,
-            segments: resume.segments,
+            segments,
             dest_dir,
             final_path,
             part_path,
+            base_filename: final_name,
+            reserved_file: None,
+            pending_conflict,
         });
     }
 
@@ -605,11 +665,6 @@ async fn prepare_download(
         None => req.dest_dir.clone(),
     };
     std::fs::create_dir_all(&dest_dir).map_err(|e| (HttpError::Io(e.to_string()), None))?;
-    let final_name = unique_filename(&dest_dir, &candidate);
-    probe.filename = final_name;
-    let final_path = dest_dir.join(&probe.filename);
-    let part_path = dest_dir.join(format!("{}.flit.part", probe.filename));
-
     let segments = if probe.resumable {
         match probe.total_size {
             Some(total) if total > 0 => initial_segments(total, req.connections),
@@ -618,15 +673,254 @@ async fn prepare_download(
     } else {
         Vec::new()
     };
+    let total = probe.total_size.unwrap_or(0);
+    let resumable = probe.resumable;
 
-    Ok(Prepared {
-        probe,
-        new_download: true,
-        segments,
-        dest_dir,
-        final_path,
-        part_path,
+    for n in 0..10_000u32 {
+        let name = if n == 0 {
+            candidate.clone()
+        } else {
+            numbered_filename(&candidate, n)
+        };
+        let final_path = dest_dir.join(&name);
+        let part_path = dest_dir.join(format!("{name}.flit.part"));
+
+        if final_path.exists() {
+            match req.conflict_resolution {
+                ConflictResolution::Ask => {
+                    probe.filename = name;
+                    return Ok(Prepared {
+                        probe,
+                        new_download: true,
+                        segments,
+                        dest_dir,
+                        final_path,
+                        part_path,
+                        base_filename: candidate,
+                        reserved_file: None,
+                        pending_conflict: Some(CheckpointData::empty()),
+                    });
+                }
+                ConflictResolution::Overwrite => {
+                    match reserve_part_file(part_path.clone(), resumable, total).await {
+                        Ok(file) => {
+                            probe.filename = name;
+                            return Ok(Prepared {
+                                probe,
+                                new_download: true,
+                                segments,
+                                dest_dir,
+                                final_path,
+                                part_path,
+                                base_filename: candidate,
+                                reserved_file: Some(file),
+                                pending_conflict: None,
+                            });
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            return Err((
+                                HttpError::Io(format!(
+                                    "another download is already writing {}",
+                                    part_path.display()
+                                )),
+                                Some(probe),
+                            ));
+                        }
+                        Err(e) => {
+                            let err = if is_disk_full(&e) {
+                                HttpError::DiskFull
+                            } else {
+                                HttpError::Io(e.to_string())
+                            };
+                            return Err((err, Some(probe)));
+                        }
+                    }
+                }
+                ConflictResolution::KeepBoth => continue,
+            }
+        } else {
+            match reserve_part_file(part_path.clone(), resumable, total).await {
+                Ok(file) => {
+                    probe.filename = name;
+                    return Ok(Prepared {
+                        probe,
+                        new_download: true,
+                        segments,
+                        dest_dir,
+                        final_path,
+                        part_path,
+                        base_filename: candidate,
+                        reserved_file: Some(file),
+                        pending_conflict: None,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    let err = if is_disk_full(&e) {
+                        HttpError::DiskFull
+                    } else {
+                        HttpError::Io(e.to_string())
+                    };
+                    return Err((err, Some(probe)));
+                }
+            }
+        }
+    }
+
+    Err((
+        HttpError::Io(format!(
+            "could not find an available filename for {candidate}"
+        )),
+        Some(probe),
+    ))
+}
+
+enum FinalizeOutcome {
+    Completed {
+        path: PathBuf,
+        filename: Option<String>,
+    },
+    NeedsDecision,
+    Failed(HttpError),
+}
+
+fn finalize_blocking(
+    conflict_resolution: ConflictResolution,
+    base_filename: &str,
+    final_path: &Path,
+    part_path: &Path,
+    desired_filename: &str,
+) -> FinalizeOutcome {
+    match conflict_resolution {
+        ConflictResolution::Ask => {
+            if final_path.exists() {
+                return FinalizeOutcome::NeedsDecision;
+            }
+            match rename_no_replace(part_path, final_path) {
+                Ok(()) => FinalizeOutcome::Completed {
+                    path: final_path.to_path_buf(),
+                    filename: None,
+                },
+                Err(e) => {
+                    if final_path.exists() {
+                        FinalizeOutcome::NeedsDecision
+                    } else {
+                        FinalizeOutcome::Failed(HttpError::Io(e.to_string()))
+                    }
+                }
+            }
+        }
+        ConflictResolution::Overwrite => match rename_replace(part_path, final_path) {
+            Ok(()) => FinalizeOutcome::Completed {
+                path: final_path.to_path_buf(),
+                filename: None,
+            },
+            Err(e) => FinalizeOutcome::Failed(HttpError::Io(e.to_string())),
+        },
+        ConflictResolution::KeepBoth => {
+            if !final_path.exists() {
+                match rename_no_replace(part_path, final_path) {
+                    Ok(()) => {
+                        return FinalizeOutcome::Completed {
+                            path: final_path.to_path_buf(),
+                            filename: Some(desired_filename.to_string()),
+                        };
+                    }
+                    Err(e) => {
+                        let exists_or_race =
+                            final_path.exists() || e.kind() == std::io::ErrorKind::AlreadyExists;
+                        if !exists_or_race {
+                            return FinalizeOutcome::Failed(HttpError::Io(e.to_string()));
+                        }
+                    }
+                }
+            }
+            let parent = final_path.parent().unwrap_or_else(|| Path::new(""));
+            let mut last_error: Option<std::io::Error> = None;
+            for n in 1..10_000u32 {
+                let name = numbered_filename(base_filename, n);
+                let candidate = parent.join(&name);
+                if candidate.exists() {
+                    continue;
+                }
+                match rename_no_replace(part_path, &candidate) {
+                    Ok(()) => {
+                        return FinalizeOutcome::Completed {
+                            path: candidate,
+                            filename: Some(name),
+                        };
+                    }
+                    Err(e) => {
+                        if candidate.exists() || e.kind() == std::io::ErrorKind::AlreadyExists {
+                            last_error = Some(e);
+                            continue;
+                        }
+                        return FinalizeOutcome::Failed(HttpError::Io(e.to_string()));
+                    }
+                }
+            }
+            FinalizeOutcome::Failed(HttpError::Io(match last_error {
+                Some(e) => format!("could not move part file to a free name: {e}"),
+                None => "could not find an available filename".to_string(),
+            }))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_part(
+    conflict_resolution: ConflictResolution,
+    base_filename: String,
+    final_path: PathBuf,
+    part_path: PathBuf,
+    probe: ProbeInfo,
+    size: u64,
+    checkpoint: CheckpointData,
+) -> HttpOutcome {
+    let desired_filename = probe.filename.clone();
+    let blocking_final = final_path.clone();
+    let blocking_part = part_path.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        finalize_blocking(
+            conflict_resolution,
+            &base_filename,
+            &blocking_final,
+            &blocking_part,
+            &desired_filename,
+        )
     })
+    .await;
+
+    match joined {
+        Ok(FinalizeOutcome::Completed { path, filename }) => {
+            let mut completed_probe = probe;
+            if let Some(name) = filename {
+                completed_probe.filename = name;
+            }
+            HttpOutcome::Completed {
+                path,
+                size,
+                probe: completed_probe,
+            }
+        }
+        Ok(FinalizeOutcome::NeedsDecision) => HttpOutcome::NeedsDecision {
+            final_path,
+            part_path,
+            complete: true,
+            probe,
+            checkpoint,
+        },
+        Ok(FinalizeOutcome::Failed(error)) => HttpOutcome::Failed {
+            error,
+            checkpoint,
+            probe: Some(probe),
+        },
+        Err(join_err) => HttpOutcome::Failed {
+            error: HttpError::Io(format!("finalize task failed: {join_err}")),
+            checkpoint,
+            probe: Some(probe),
+        },
+    }
 }
 
 pub async fn run_download(
@@ -638,6 +932,16 @@ pub async fn run_download(
     events: Option<mpsc::UnboundedSender<DownloadEvent>>,
 ) -> HttpOutcome {
     if external_cancel.is_cancelled() {
+        if let Some(resume) = &req.resume {
+            return HttpOutcome::Paused {
+                checkpoint: CheckpointData::from_segments(
+                    resume.segments.clone(),
+                    resume.probe.total_size,
+                    resume.probe.resumable && !resume.segments.is_empty(),
+                ),
+                probe: Some(resume.probe.clone()),
+            };
+        }
         return HttpOutcome::Paused {
             checkpoint: CheckpointData::empty(),
             probe: None,
@@ -663,32 +967,47 @@ pub async fn run_download(
     );
     emit(&events, DownloadEvent::Probe(prepared.probe.clone()));
 
-    let part_path = prepared.part_path.clone();
-    let final_path = prepared.final_path.clone();
-    let probe_for_outcome = Some(prepared.probe.clone());
+    let Prepared {
+        probe,
+        new_download,
+        segments,
+        dest_dir: _,
+        final_path,
+        part_path,
+        base_filename,
+        reserved_file,
+        pending_conflict,
+    } = prepared;
 
-    // Create or open the part file.
-    let file_result = if prepared.new_download {
-        let part_path = part_path.clone();
-        let resumable = prepared.probe.resumable;
-        let total = prepared.probe.total_size.unwrap_or(0);
-        tokio::task::spawn_blocking(move || -> Result<File, std::io::Error> {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&part_path)?;
-            if resumable && total > 0 {
-                file.set_len(total)?;
+    if let Some(checkpoint) = pending_conflict {
+        return HttpOutcome::NeedsDecision {
+            final_path,
+            part_path,
+            complete: false,
+            probe,
+            checkpoint,
+        };
+    }
+
+    let conflict_resolution = req.conflict_resolution;
+    let probe_for_outcome = Some(probe.clone());
+
+    // Fresh downloads use the atomically reserved part handle; resumes open the existing part.
+    let file = if new_download {
+        match reserved_file {
+            Some(file) => Arc::new(file),
+            None => {
+                return HttpOutcome::Failed {
+                    checkpoint: CheckpointData::empty(),
+                    probe: probe_for_outcome,
+                    error: HttpError::Io("part file was not reserved".into()),
+                };
             }
-            Ok(file)
-        })
-        .await
+        }
     } else {
         let part_path = part_path.clone();
-        let total = prepared.probe.total_size.unwrap_or(0);
-        tokio::task::spawn_blocking(move || -> Result<File, std::io::Error> {
+        let total = probe.total_size.unwrap_or(0);
+        let opened = tokio::task::spawn_blocking(move || -> Result<File, std::io::Error> {
             let file = OpenOptions::new().read(true).write(true).open(&part_path)?;
             let len = file.metadata()?.len();
             if len != total {
@@ -699,46 +1018,36 @@ pub async fn run_download(
             }
             Ok(file)
         })
-        .await
-    };
-
-    let file = match file_result {
-        Ok(Ok(file)) => Arc::new(file),
-        Ok(Err(e)) if !prepared.new_download => {
-            return HttpOutcome::Failed {
-                checkpoint: CheckpointData::empty(),
-                probe: probe_for_outcome,
-                error: HttpError::InvalidResume(e.to_string()),
-            };
-        }
-        Ok(Err(e)) => {
-            return HttpOutcome::Failed {
-                checkpoint: CheckpointData::empty(),
-                probe: probe_for_outcome,
-                error: if is_disk_full(&e) {
-                    HttpError::DiskFull
-                } else {
-                    HttpError::Io(e.to_string())
-                },
-            };
-        }
-        Err(e) => {
-            return HttpOutcome::Failed {
-                checkpoint: CheckpointData::empty(),
-                probe: probe_for_outcome,
-                error: HttpError::Io(e.to_string()),
-            };
+        .await;
+        match opened {
+            Ok(Ok(file)) => Arc::new(file),
+            Ok(Err(e)) => {
+                return HttpOutcome::Failed {
+                    checkpoint: CheckpointData::empty(),
+                    probe: probe_for_outcome,
+                    error: HttpError::InvalidResume(e.to_string()),
+                };
+            }
+            Err(e) => {
+                return HttpOutcome::Failed {
+                    checkpoint: CheckpointData::empty(),
+                    probe: probe_for_outcome,
+                    error: HttpError::Io(e.to_string()),
+                };
+            }
         }
     };
 
-    if !prepared.probe.resumable {
+    if !probe.resumable {
         return run_single_stream(
             req,
             client,
-            &prepared.probe,
+            &probe,
             file,
             part_path,
             final_path,
+            base_filename,
+            conflict_resolution,
             external_cancel,
             local_limiter,
             global_limiter,
@@ -748,7 +1057,7 @@ pub async fn run_download(
     }
 
     // Resumable range download.
-    let Some(total) = prepared.probe.total_size else {
+    let Some(total) = probe.total_size else {
         return HttpOutcome::Failed {
             checkpoint: CheckpointData::empty(),
             probe: probe_for_outcome,
@@ -756,10 +1065,10 @@ pub async fn run_download(
         };
     };
 
-    let mut plan_segments = if prepared.segments.is_empty() {
+    let mut plan_segments = if segments.is_empty() {
         initial_segments(total, req.connections)
     } else {
-        prepared.segments
+        segments
     };
     for seg in &mut plan_segments {
         seg.end = seg.end.min(total);
@@ -777,37 +1086,35 @@ pub async fn run_download(
     if total == 0 {
         let _ = sync_file(file.clone()).await;
         drop(file);
-        return match tokio::fs::rename(&part_path, &final_path).await {
-            Ok(()) => HttpOutcome::Completed {
-                path: final_path,
-                size: 0,
-                probe: prepared.probe,
-            },
-            Err(e) => HttpOutcome::Failed {
-                checkpoint: CheckpointData::from_segments(Vec::new(), Some(0), true),
-                probe: probe_for_outcome,
-                error: HttpError::Io(e.to_string()),
-            },
-        };
+        let checkpoint = CheckpointData::from_segments(Vec::new(), Some(0), true);
+        return finalize_part(
+            conflict_resolution,
+            base_filename,
+            final_path,
+            part_path,
+            probe,
+            0,
+            checkpoint,
+        )
+        .await;
     }
 
     let gate = Arc::new(WriteGate::new());
     let internal_cancel = CancellationToken::new();
-    let strong_etag = prepared
-        .probe
+    let strong_etag = probe
         .etag
         .clone()
         .filter(|e| !e.trim_start().starts_with("W/"));
     let ctx = WorkerCtx {
         client: client.clone(),
-        url: prepared.probe.final_url.clone(),
+        url: probe.final_url.clone(),
         headers: req.headers.clone(),
         file: file.clone(),
         gate: gate.clone(),
         local_limiter: local_limiter.clone(),
         global_limiter: global_limiter.clone(),
         strong_etag,
-        last_modified: prepared.probe.last_modified.clone(),
+        last_modified: probe.last_modified.clone(),
         expected_total: Some(total),
     };
 
@@ -930,22 +1237,16 @@ pub async fn run_download(
     // All workers finished successfully. Drop our file handle, then move the part file into place.
     drop(ctx);
     drop(file);
-    match tokio::fs::rename(&part_path, &final_path).await {
-        Ok(()) => HttpOutcome::Completed {
-            path: final_path,
-            size: total,
-            probe: prepared.probe,
-        },
-        Err(e) => HttpOutcome::Failed {
-            checkpoint: final_checkpoint,
-            probe: probe_for_outcome,
-            error: if final_path.exists() {
-                HttpError::DestinationExists(final_path.to_string_lossy().to_string())
-            } else {
-                HttpError::Io(e.to_string())
-            },
-        },
-    }
+    finalize_part(
+        conflict_resolution,
+        base_filename,
+        final_path,
+        part_path,
+        probe,
+        total,
+        final_checkpoint,
+    )
+    .await
 }
 
 async fn single_failed(
@@ -984,6 +1285,8 @@ async fn run_single_stream(
     file: Arc<File>,
     part_path: PathBuf,
     final_path: PathBuf,
+    base_filename: String,
+    conflict_resolution: ConflictResolution,
     cancel: CancellationToken,
     local_limiter: Arc<RateLimiter>,
     global_limiter: Option<Arc<RateLimiter>>,
@@ -1130,22 +1433,16 @@ async fn run_single_stream(
         return single_failed(file, part_path, probe_out, e).await;
     }
     drop(file);
-    match tokio::fs::rename(&part_path, &final_path).await {
-        Ok(()) => HttpOutcome::Completed {
-            path: final_path,
-            size: pos,
-            probe: probe.clone(),
-        },
-        Err(e) => HttpOutcome::Failed {
-            checkpoint: CheckpointData::empty(),
-            probe: probe_out,
-            error: if final_path.exists() {
-                HttpError::DestinationExists(final_path.to_string_lossy().to_string())
-            } else {
-                HttpError::Io(e.to_string())
-            },
-        },
-    }
+    finalize_part(
+        conflict_resolution,
+        base_filename,
+        final_path,
+        part_path,
+        probe.clone(),
+        pos,
+        CheckpointData::empty(),
+    )
+    .await
 }
 
 #[cfg(test)]

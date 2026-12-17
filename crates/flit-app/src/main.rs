@@ -16,6 +16,7 @@ fn usage() -> &'static str {
        flit [URL | magnet-link | file.torrent]\n\
        flit --tray        start hidden in the notification area\n\
        flit --register-browser-host   register the browser extension helper and exit\n\
+       flit --set-startup             enable the per-user Start with Windows entry and exit\n\
        flit --init-defaults --download-dir DIR [--no-auto-sort]\n\
                           create fresh settings and folders for the installer and exit\n"
 }
@@ -135,7 +136,7 @@ fn main() -> eframe::Result<()> {
     // Headless helper used by the installer and setup scripts: registers the browser
     // native-messaging host for Flit's pinned extension ID and exits.
     if raw_args.iter().any(|a| a == "--register-browser-host") {
-        match ipc::register_native_host(None) {
+        match ipc::register_native_host_configured() {
             Ok(message) => {
                 println!("{message}");
                 drop(_log_guard);
@@ -143,6 +144,29 @@ fn main() -> eframe::Result<()> {
             }
             Err(e) => {
                 eprintln!("{e}");
+                drop(_log_guard);
+                std::process::exit(1);
+            }
+        }
+    }
+    // Headless helper used by the installer's Start with Windows task. Running this through the
+    // original user context avoids writing the admin's HKCU startup value during OTS UAC.
+    if raw_args.iter().any(|a| a == "--set-startup") {
+        match std::env::current_exe() {
+            Ok(exe) => match flit_platform::set_start_with_windows(true, &exe) {
+                Ok(()) => {
+                    println!("Flit startup entry enabled for {}.", exe.display());
+                    drop(_log_guard);
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("Could not enable the Flit startup entry: {e}");
+                    drop(_log_guard);
+                    std::process::exit(1);
+                }
+            },
+            Err(e) => {
+                eprintln!("Could not locate the Flit executable: {e}");
                 drop(_log_guard);
                 std::process::exit(1);
             }
@@ -173,26 +197,88 @@ fn main() -> eframe::Result<()> {
         }
     };
 
-    // Hand off to an already-running instance if there is one.
+    // Hand off to an already-running instance if there is one. Each forwarded target gets a
+    // stable request id so retries after a timeout are idempotent.
+    let request_ids: Vec<Option<String>> = targets
+        .iter()
+        .map(|_| Some(uuid::Uuid::new_v4().to_string()))
+        .collect();
     if targets.is_empty() && start_hidden {
         if runtime.block_on(ipc::is_primary_running()) {
             return Ok(());
         }
     } else if targets.is_empty() {
-        if runtime.block_on(ipc::try_forward_to_running(None)) {
+        if runtime.block_on(ipc::try_forward_to_running(None, None)) {
             return Ok(());
         }
     } else {
         let first = targets[0].clone();
-        if runtime.block_on(ipc::try_forward_to_running(Some(first))) {
-            for target in targets.iter().skip(1) {
-                let _ = runtime.block_on(ipc::try_forward_to_running(Some(target.clone())));
+        if runtime.block_on(ipc::try_forward_to_running(
+            Some(first),
+            request_ids[0].clone(),
+        )) {
+            for (target, req_id) in targets.iter().skip(1).zip(request_ids.iter().skip(1)) {
+                let _ = runtime.block_on(ipc::try_forward_to_running(
+                    Some(target.clone()),
+                    req_id.clone(),
+                ));
             }
             return Ok(());
         }
     }
 
-    let handle = service::spawn_service(runtime.handle(), targets);
+    // Atomic primary election for concurrent launches: if another process became primary while we
+    // were starting, retry handing off to it instead of opening a second window.
+    let single_instance = match flit_platform::try_acquire_single_instance() {
+        Some(guard) => guard,
+        None => {
+            let mut handed_off = false;
+            for _ in 0..85 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if targets.is_empty() && start_hidden {
+                    if runtime.block_on(ipc::is_primary_running()) {
+                        handed_off = true;
+                        break;
+                    }
+                } else if targets.is_empty() {
+                    if runtime.block_on(ipc::try_forward_to_running(None, None)) {
+                        handed_off = true;
+                        break;
+                    }
+                } else if runtime.block_on(ipc::try_forward_to_running(
+                    Some(targets[0].clone()),
+                    request_ids[0].clone(),
+                )) {
+                    for (target, req_id) in targets.iter().skip(1).zip(request_ids.iter().skip(1)) {
+                        let _ = runtime.block_on(ipc::try_forward_to_running(
+                            Some(target.clone()),
+                            req_id.clone(),
+                        ));
+                    }
+                    handed_off = true;
+                    break;
+                }
+            }
+            if handed_off {
+                return Ok(());
+            }
+            eprintln!("Another Flit instance is already running, but it did not respond.");
+            drop(_log_guard);
+            std::process::exit(1);
+        }
+    };
+    let _single_instance = single_instance;
+
+    let handle = match service::spawn_service(runtime.handle(), targets) {
+        Ok(handle) => handle,
+        Err(e) => {
+            eprintln!("{e}");
+            tracing::error!("Flit startup failed: {e}");
+            flit_platform::show_error_dialog("Flit could not start", &e);
+            drop(_log_guard);
+            std::process::exit(1);
+        }
+    };
     let shutdown_handle = handle.clone();
     let runtime_handle = runtime.handle().clone();
 

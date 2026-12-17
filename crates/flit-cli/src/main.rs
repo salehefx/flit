@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use flit_core::{
-    now_unix, paths, CheckpointData, DownloadKind, DownloadRecord, DownloadStatus, HttpResume,
-    ProbeInfo,
+    now_unix, paths, CheckpointData, ConflictResolution, DownloadKind, DownloadRecord,
+    DownloadStatus, HttpResume, ProbeInfo,
 };
 use flit_http::{
     build_client, probe_url, run_download, DownloadEvent, HttpOutcome, HttpRequest, RateLimiter,
@@ -70,6 +70,26 @@ fn apply_outcome(record: &mut DownloadRecord, outcome: HttpOutcome) {
             record.status = DownloadStatus::Paused;
             record.error = None;
             apply_checkpoint(record, &checkpoint, probe, false);
+        }
+        HttpOutcome::NeedsDecision {
+            complete,
+            probe,
+            final_path,
+            ..
+        } => {
+            record.status = DownloadStatus::NeedsDecision;
+            record.conflict_complete = complete;
+            if !probe.filename.is_empty() {
+                record.filename = probe.filename;
+            }
+            if !complete {
+                record.conflict_resolution = ConflictResolution::Ask;
+            }
+            record.error = Some(format!(
+                "destination already exists: {}; choose overwrite or keep both",
+                final_path.display()
+            ));
+            record.finished_at = None;
         }
         HttpOutcome::Failed {
             error,
@@ -213,6 +233,14 @@ async fn download_and_persist(
         );
     } else if record.status == DownloadStatus::Paused {
         println!("Paused. Resume with: flit-cli resume {}", record.id);
+    } else if record.status == DownloadStatus::NeedsDecision {
+        eprintln!(
+            "Needs decision: {}",
+            record
+                .error
+                .clone()
+                .unwrap_or_else(|| "destination already exists".into())
+        );
     } else {
         eprintln!(
             "Failed: {}",
@@ -305,6 +333,8 @@ async fn cmd_get(args: &[String]) -> Result<i32, String> {
         position,
         status: DownloadStatus::Downloading,
         auto_organize: false,
+        conflict_resolution: ConflictResolution::Ask,
+        conflict_complete: false,
         size: None,
         downloaded: 0,
         error: None,
@@ -328,6 +358,7 @@ async fn cmd_get(args: &[String]) -> Result<i32, String> {
         headers: Vec::new(),
         resume: None,
         folder_resolver: None,
+        conflict_resolution: ConflictResolution::Ask,
     };
     let status = download_and_persist(&store, record.clone(), req, limit_bps).await?;
     Ok(if status == DownloadStatus::Completed {
@@ -405,6 +436,7 @@ async fn cmd_resume(args: &[String]) -> Result<i32, String> {
         headers: Vec::new(),
         resume: Some(resume),
         folder_resolver: None,
+        conflict_resolution: record.conflict_resolution,
     };
     let status = download_and_persist(&store, record.clone(), req, limit_bps).await?;
     Ok(if status == DownloadStatus::Completed {

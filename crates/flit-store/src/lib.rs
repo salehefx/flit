@@ -9,14 +9,14 @@ use std::str::FromStr;
 
 use chrono::{NaiveDate, NaiveTime};
 use flit_core::{
-    now_unix, AfterFinish, DownloadKind, DownloadRecord, DownloadStatus, HttpResume, ProbeInfo,
-    QueueRecord, ScheduleRecord, ScheduleStart, SegmentState,
+    now_unix, AfterFinish, ConflictResolution, DownloadKind, DownloadRecord, DownloadStatus,
+    HttpResume, PendingMove, ProbeInfo, QueueRecord, ScheduleRecord, ScheduleStart, SegmentState,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use thiserror::Error;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -102,6 +102,8 @@ impl Store {
                     position INTEGER NOT NULL DEFAULT 0,
                     status TEXT NOT NULL,
                     auto_organize INTEGER NOT NULL DEFAULT 0,
+                    conflict_resolution TEXT NOT NULL DEFAULT 'ask',
+                    conflict_complete INTEGER NOT NULL DEFAULT 0,
                     size INTEGER,
                     downloaded INTEGER NOT NULL DEFAULT 0,
                     error TEXT,
@@ -130,17 +132,46 @@ impl Store {
                     created_at INTEGER NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_schedules_queue ON schedules(queue_id);
+
+                CREATE TABLE IF NOT EXISTS pending_moves (
+                    download_id TEXT PRIMARY KEY,
+                    old_dir TEXT NOT NULL,
+                    new_dir TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
                 "#,
             )?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
-        if version == 1 {
+        if version > 0 && version < SCHEMA_VERSION {
             let tx = self.conn.transaction()?;
-            tx.execute(
-                "ALTER TABLE downloads ADD COLUMN auto_organize INTEGER NOT NULL DEFAULT 0",
-                [],
-            )?;
+            if version < 2 {
+                tx.execute(
+                    "ALTER TABLE downloads ADD COLUMN auto_organize INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )?;
+            }
+            if version < 3 {
+                tx.execute(
+                    "ALTER TABLE downloads ADD COLUMN conflict_resolution TEXT NOT NULL DEFAULT 'ask'",
+                    [],
+                )?;
+                tx.execute(
+                    "ALTER TABLE downloads ADD COLUMN conflict_complete INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )?;
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS pending_moves (
+                        download_id TEXT PRIMARY KEY,
+                        old_dir TEXT NOT NULL,
+                        new_dir TEXT NOT NULL,
+                        filename TEXT NOT NULL,
+                        created_at INTEGER NOT NULL
+                    );",
+                )?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -297,9 +328,10 @@ impl Store {
         self.conn.execute(
             r#"INSERT INTO downloads(
                 id, kind, url, filename, save_dir, final_path, queue_id, position, status,
-                auto_organize, size, downloaded, error, resume_json, torrent_info_hash,
-                torrent_selected_files_json, connections, added_at, started_at, finished_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)"#,
+                auto_organize, conflict_resolution, conflict_complete, size, downloaded, error,
+                resume_json, torrent_info_hash, torrent_selected_files_json, connections,
+                added_at, started_at, finished_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)"#,
             params![
                 d.id.to_string(),
                 d.kind.as_str(),
@@ -311,6 +343,8 @@ impl Store {
                 d.position,
                 d.status.as_str(),
                 d.auto_organize as i64,
+                d.conflict_resolution.as_str(),
+                d.conflict_complete as i64,
                 opt_u64_to_i64(d.size),
                 u64_to_i64(d.downloaded),
                 d.error,
@@ -330,10 +364,11 @@ impl Store {
         let changed = self.conn.execute(
             r#"UPDATE downloads SET
                 kind = ?2, url = ?3, filename = ?4, save_dir = ?5, final_path = ?6,
-                queue_id = ?7, position = ?8, status = ?9, auto_organize = ?10, size = ?11,
-                downloaded = ?12, error = ?13, resume_json = ?14, torrent_info_hash = ?15,
-                torrent_selected_files_json = ?16, connections = ?17, added_at = ?18,
-                started_at = ?19, finished_at = ?20
+                queue_id = ?7, position = ?8, status = ?9, auto_organize = ?10,
+                conflict_resolution = ?11, conflict_complete = ?12, size = ?13,
+                downloaded = ?14, error = ?15, resume_json = ?16, torrent_info_hash = ?17,
+                torrent_selected_files_json = ?18, connections = ?19, added_at = ?20,
+                started_at = ?21, finished_at = ?22
                WHERE id = ?1"#,
             params![
                 d.id.to_string(),
@@ -346,6 +381,8 @@ impl Store {
                 d.position,
                 d.status.as_str(),
                 d.auto_organize as i64,
+                d.conflict_resolution.as_str(),
+                d.conflict_complete as i64,
                 opt_u64_to_i64(d.size),
                 u64_to_i64(d.downloaded),
                 d.error,
@@ -362,6 +399,60 @@ impl Store {
             return Err(StoreError::NotFound(format!("download {}", d.id)));
         }
         Ok(())
+    }
+
+    pub fn record_pending_move(&self, m: &PendingMove) -> Result<(), StoreError> {
+        self.conn.execute(
+            r#"INSERT INTO pending_moves(download_id, old_dir, new_dir, filename, created_at)
+               VALUES (?1, ?2, ?3, ?4, ?5)
+               ON CONFLICT(download_id) DO UPDATE SET
+                 old_dir = excluded.old_dir, new_dir = excluded.new_dir,
+                 filename = excluded.filename, created_at = excluded.created_at"#,
+            params![
+                m.download_id.to_string(),
+                m.old_dir,
+                m.new_dir,
+                m.filename,
+                m.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_pending_move(&self, id: Uuid) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM pending_moves WHERE download_id = ?1",
+            params![id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_pending_moves(&self) -> Result<Vec<PendingMove>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT download_id, old_dir, new_dir, filename, created_at FROM pending_moves ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id_text: String = row.get(0)?;
+            let id = Uuid::parse_str(&id_text).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            Ok(PendingMove {
+                download_id: id,
+                old_dir: row.get(1)?,
+                new_dir: row.get(2)?,
+                filename: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     pub fn delete_download(&self, id: Uuid) -> Result<(), StoreError> {
@@ -474,8 +565,9 @@ impl Store {
 }
 
 const DOWNLOAD_SELECT: &str = r#"SELECT id, kind, url, filename, save_dir, final_path, queue_id, position, status,
-    auto_organize, size, downloaded, error, resume_json, torrent_info_hash, torrent_selected_files_json,
-    connections, added_at, started_at, finished_at FROM downloads"#;
+    auto_organize, conflict_resolution, conflict_complete, size, downloaded, error, resume_json,
+    torrent_info_hash, torrent_selected_files_json, connections, added_at, started_at,
+    finished_at FROM downloads"#;
 
 fn map_queue(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueueRecord> {
     Ok(QueueRecord {
@@ -549,10 +641,18 @@ fn map_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
             Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
         )
     })?;
-    let selected_json: Option<String> = row.get(15)?;
+    let conflict_text: String = row.get(10)?;
+    let conflict_resolution = ConflictResolution::from_str(&conflict_text).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            10,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+        )
+    })?;
+    let selected_json: Option<String> = row.get(17)?;
     let torrent_selected_files = match selected_json {
         Some(text) => Some(serde_json::from_str::<Vec<usize>>(&text).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(15, rusqlite::types::Type::Text, Box::new(e))
+            rusqlite::Error::FromSqlConversionFailure(17, rusqlite::types::Type::Text, Box::new(e))
         })?),
         None => None,
     };
@@ -567,16 +667,18 @@ fn map_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
         position: row.get(7)?,
         status,
         auto_organize: row.get::<_, i64>(9)? != 0,
-        size: row.get::<_, Option<i64>>(10)?.map(from_i64_u64),
-        downloaded: from_i64_u64(row.get::<_, i64>(11)?),
-        error: row.get(12)?,
-        resume: resume_from_json(row.get(13)?)?,
-        torrent_info_hash: row.get(14)?,
+        conflict_resolution,
+        conflict_complete: row.get::<_, i64>(11)? != 0,
+        size: row.get::<_, Option<i64>>(12)?.map(from_i64_u64),
+        downloaded: from_i64_u64(row.get::<_, i64>(13)?),
+        error: row.get(14)?,
+        resume: resume_from_json(row.get(15)?)?,
+        torrent_info_hash: row.get(16)?,
         torrent_selected_files,
-        connections: row.get::<_, Option<i64>>(16)?.map(|c| c.max(1) as u32),
-        added_at: row.get(17)?,
-        started_at: row.get(18)?,
-        finished_at: row.get(19)?,
+        connections: row.get::<_, Option<i64>>(18)?.map(|c| c.max(1) as u32),
+        added_at: row.get(19)?,
+        started_at: row.get(20)?,
+        finished_at: row.get(21)?,
     })
 }
 
@@ -722,6 +824,8 @@ mod tests {
             position: 1,
             status: DownloadStatus::Queued,
             auto_organize: false,
+            conflict_resolution: ConflictResolution::Ask,
+            conflict_complete: false,
             size: None,
             downloaded: 0,
             error: None,
@@ -893,5 +997,147 @@ mod tests {
         let store = Store::open(&path).unwrap();
         assert!(store.get_download(id).unwrap().is_some());
         assert_eq!(store.list_downloads().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn conflict_resolution_and_pending_moves_roundtrip() {
+        let store = Store::open_in_memory().unwrap();
+        let q = store.default_queue().unwrap();
+        let id = Uuid::new_v4();
+        let mut d = sample_download(q.id, id);
+        d.conflict_resolution = ConflictResolution::KeepBoth;
+        d.conflict_complete = true;
+        d.status = DownloadStatus::NeedsDecision;
+        store.insert_download(&d).unwrap();
+        let loaded = store.get_download(id).unwrap().unwrap();
+        assert_eq!(loaded.conflict_resolution, ConflictResolution::KeepBoth);
+        assert!(loaded.conflict_complete);
+        assert_eq!(loaded.status, DownloadStatus::NeedsDecision);
+
+        let pending = PendingMove {
+            download_id: id,
+            old_dir: "C:\\old".into(),
+            new_dir: "C:\\new".into(),
+            filename: "file.bin".into(),
+            created_at: 123,
+        };
+        store.record_pending_move(&pending).unwrap();
+        assert_eq!(store.list_pending_moves().unwrap(), vec![pending]);
+        store.clear_pending_move(id).unwrap();
+        assert!(store.list_pending_moves().unwrap().is_empty());
+    }
+
+    fn create_legacy_database(path: &Path, version: i64) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE queues (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                max_concurrent INTEGER NOT NULL DEFAULT 4,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                position INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE downloads (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                url TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                save_dir TEXT NOT NULL,
+                final_path TEXT,
+                queue_id INTEGER NOT NULL REFERENCES queues(id),
+                position INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                size INTEGER,
+                downloaded INTEGER NOT NULL DEFAULT 0,
+                error TEXT,
+                resume_json TEXT,
+                torrent_info_hash TEXT,
+                torrent_selected_files_json TEXT,
+                connections INTEGER,
+                added_at INTEGER NOT NULL,
+                started_at INTEGER,
+                finished_at INTEGER
+            );
+            CREATE TABLE schedules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                queue_id INTEGER NOT NULL REFERENCES queues(id) ON DELETE CASCADE,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                start_kind TEXT NOT NULL,
+                start_date TEXT,
+                start_time TEXT NOT NULL,
+                days_mask INTEGER,
+                stop_time TEXT,
+                retries INTEGER,
+                after_finish TEXT NOT NULL DEFAULT 'none',
+                created_at INTEGER NOT NULL
+            );
+            INSERT INTO queues(name, max_concurrent, is_default, position, created_at)
+                VALUES ('Main Downloads', 4, 1, 0, 1);
+            INSERT INTO downloads(id, kind, url, filename, save_dir, queue_id, position, status, added_at)
+                VALUES ('11111111-1111-1111-1111-111111111111', 'http', 'http://example.test/a',
+                        'a.bin', 'C:\\Downloads', 1, 1, 'paused', 1);
+            "#,
+        )
+        .unwrap();
+        if version >= 2 {
+            conn.execute(
+                "ALTER TABLE downloads ADD COLUMN auto_organize INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .unwrap();
+        }
+        conn.pragma_update(None, "user_version", version).unwrap();
+    }
+
+    #[test]
+    fn migrates_v1_database_preserving_download() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("legacy-v1.db");
+        create_legacy_database(&path, 1);
+        let store = Store::open(&path).unwrap();
+        let id = Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
+        let loaded = store.get_download(id).unwrap().unwrap();
+        assert_eq!(loaded.filename, "a.bin");
+        assert!(!loaded.auto_organize);
+        assert_eq!(loaded.conflict_resolution, ConflictResolution::Ask);
+        assert!(!loaded.conflict_complete);
+        // New columns and the pending-move table are writable after migration.
+        let mut changed = loaded;
+        changed.conflict_resolution = ConflictResolution::Overwrite;
+        store.update_download(&changed).unwrap();
+        store
+            .record_pending_move(&PendingMove {
+                download_id: id,
+                old_dir: "C:\\Downloads".into(),
+                new_dir: "D:\\Downloads".into(),
+                filename: "a.bin".into(),
+                created_at: 2,
+            })
+            .unwrap();
+        assert_eq!(store.list_pending_moves().unwrap().len(), 1);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.list_pending_moves().unwrap().len(), 1);
+        assert_eq!(
+            reopened
+                .get_download(id)
+                .unwrap()
+                .unwrap()
+                .conflict_resolution,
+            ConflictResolution::Overwrite
+        );
+    }
+
+    #[test]
+    fn migrates_v2_database_with_pending_move_table() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("legacy-v2.db");
+        create_legacy_database(&path, 2);
+        let store = Store::open(&path).unwrap();
+        let id = Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
+        let loaded = store.get_download(id).unwrap().unwrap();
+        assert_eq!(loaded.conflict_resolution, ConflictResolution::Ask);
+        assert!(store.list_pending_moves().unwrap().is_empty());
     }
 }

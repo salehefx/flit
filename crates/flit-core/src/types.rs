@@ -42,6 +42,8 @@ pub enum DownloadStatus {
     Probing,
     Downloading,
     Paused,
+    /// A filename/folder conflict needs the user to choose Overwrite or Keep both.
+    NeedsDecision,
     Completed,
     Failed,
 }
@@ -53,6 +55,7 @@ impl DownloadStatus {
             Self::Probing => "probing",
             Self::Downloading => "downloading",
             Self::Paused => "paused",
+            Self::NeedsDecision => "needs_decision",
             Self::Completed => "completed",
             Self::Failed => "failed",
         }
@@ -76,6 +79,7 @@ impl FromStr for DownloadStatus {
             "probing" => Ok(Self::Probing),
             "downloading" => Ok(Self::Downloading),
             "paused" => Ok(Self::Paused),
+            "needs_decision" => Ok(Self::NeedsDecision),
             "completed" => Ok(Self::Completed),
             "failed" => Ok(Self::Failed),
             other => Err(format!("unknown download status: {other}")),
@@ -90,10 +94,47 @@ impl fmt::Display for DownloadStatus {
             Self::Probing => "Connecting",
             Self::Downloading => "Downloading",
             Self::Paused => "Paused",
+            Self::NeedsDecision => "Needs decision",
             Self::Completed => "Complete",
             Self::Failed => "Error",
         };
         f.write_str(label)
+    }
+}
+
+/// How Flit handles an existing destination file for a normal download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictResolution {
+    /// Ask the user to choose Overwrite or Keep both.
+    #[default]
+    Ask,
+    /// Replace the existing file atomically once the new download is complete.
+    Overwrite,
+    /// Save alongside the existing file using the next free `Name (n).ext` name.
+    KeepBoth,
+}
+
+impl ConflictResolution {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Overwrite => "overwrite",
+            Self::KeepBoth => "keep_both",
+        }
+    }
+}
+
+impl FromStr for ConflictResolution {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "ask" => Ok(Self::Ask),
+            "overwrite" => Ok(Self::Overwrite),
+            "keep_both" => Ok(Self::KeepBoth),
+            other => Err(format!("unknown conflict resolution: {other}")),
+        }
     }
 }
 
@@ -200,6 +241,13 @@ pub struct DownloadRecord {
     /// resolver. Explicit folder overrides and torrents always store this as false.
     #[serde(default)]
     pub auto_organize: bool,
+    /// User's choice for an existing destination file (only used for normal HTTP downloads).
+    #[serde(default)]
+    pub conflict_resolution: ConflictResolution,
+    /// True when a pending conflict already has all bytes in the part file and only needs the
+    /// final move (Overwrite or Keep both) after the user decides.
+    #[serde(default)]
+    pub conflict_complete: bool,
     pub size: Option<u64>,
     pub downloaded: u64,
     pub error: Option<String>,
@@ -220,6 +268,16 @@ impl DownloadRecord {
         }
         Some((self.downloaded as f64 / total as f64).clamp(0.0, 1.0) as f32)
     }
+}
+
+/// A part-file move that was started but not yet recorded in the download row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingMove {
+    pub download_id: DownloadId,
+    pub old_dir: String,
+    pub new_dir: String,
+    pub filename: String,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -324,6 +382,9 @@ pub struct BrowserCapture {
     pub mime: Option<String>,
     #[serde(default)]
     pub total_bytes: Option<u64>,
+    /// Optional client-generated idempotency key supplied by the browser extension.
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

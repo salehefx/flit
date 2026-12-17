@@ -148,6 +148,75 @@ pub fn is_start_with_windows_enabled() -> bool {
         .unwrap_or(false)
 }
 
+/// Cross-process guard that ensures only one Flit instance owns the per-session single-instance
+/// mutex. Dropping the guard releases it.
+pub struct SingleInstanceGuard {
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+/// Try to become the primary Flit instance for this Windows session. Returns `None` if another
+/// process already holds the mutex (or the mutex could not be created).
+#[cfg(windows)]
+pub fn try_acquire_single_instance() -> Option<SingleInstanceGuard> {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    let name: Vec<u16> = "Local\\Flit-SingleInstance"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        return None;
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(handle);
+        }
+        return None;
+    }
+    Some(SingleInstanceGuard { handle })
+}
+
+#[cfg(not(windows))]
+pub fn try_acquire_single_instance() -> Option<SingleInstanceGuard> {
+    Some(SingleInstanceGuard {})
+}
+
+/// Show a native error message box without adding a TaskDialog/comctl32-v6 import to `flit.exe`
+/// (which would break the headless installer helper modes on systems without that manifest).
+pub fn show_error_dialog(title: &str, message: &str) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let title_w: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+        let message_w: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                message_w.as_ptr(),
+                title_w.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = title;
+        eprintln!("{message}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

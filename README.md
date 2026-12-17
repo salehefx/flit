@@ -52,7 +52,7 @@ cargo build --release -p flit-app -p flit-host
 
 ### Packaging (portable folder + installer)
 
-Inno Setup is required for the installer (Inno Setup 6 or 7; `ISCC.exe` is located
+Inno Setup is required for the installer (Inno Setup 6.3 or newer; `ISCC.exe` is located
 automatically).
 
 ```powershell
@@ -96,24 +96,32 @@ access-denied error.
   seed settings are written for the launching user.
 - Existing `config.toml` is never overwritten by reinstalling or upgrading.
 
-The setup helper steps (`--init-defaults`, `--register-browser-host`) run as the original, non-elevated user via
-`runasoriginaluser`, so with standard User Account Control the config and browser-host registry keys land in the
-logged-in user's profile even when an administrator approves the UAC prompt. Caveat: `runasoriginaluser` has no
-effect if Setup was started via “Run as administrator” or from an already-elevated process; in that case those
-helper steps run as that elevated account.
+The setup helper steps (`--init-defaults`, `--register-browser-host`, and the optional startup task's
+`--set-startup`) run as the original user via `runasoriginaluser`/`ExecAsOriginalUser`, so with standard User
+Account Control the config, browser-host registry keys and optional Startup entry land in the logged-in user's
+profile even when an administrator approves the UAC prompt. Caveat: those original-user helpers have no effect if
+Setup was started via “Run as administrator” or from an already-elevated process; in that case they run as that
+elevated account. The uninstall startup cleanup removes the current user's startup value; under over-the-shoulder
+elevation where a different administrator installs for all users, remove the standard user's `Flit` value from
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` manually after uninstalling if needed.
 
-Flit itself always runs as a normal user; your database/config/logs stay under `%LOCALAPPDATA%\Flit`. The
-**Start with Windows** installer task writes the startup entry for the user running the installer
-(`HKCU\...\Run`).
+Flit normally runs as a normal user; your database/config/logs stay under `%LOCALAPPDATA%\Flit`. If Setup
+itself was launched elevated (for example via “Run as administrator” or from an already-elevated process), the
+postinstall launch and helper steps can also run elevated. The **Start with Windows** installer task writes the
+startup entry for the user running the installer (`HKCU\...\Run`).
 
 - Adds Start Menu shortcuts, an optional Desktop shortcut, and an uninstaller.
 - Offers **Start Flit when Windows starts (minimized to the tray)** as an installer task (checked
   by default; can be changed later in Flit Settings or Windows Task Manager → Startup apps).
 - Automatically registers `flit-host.exe` as the browser native-messaging host for Flit's pinned
   extension ID (Chrome, Brave, Chromium and Edge registry locations). Loading the unpacked
-  extension is the only browser step; no extension ID copy/paste is needed.
-- Uninstall removes the app, shortcuts, startup value, browser host registry keys and the native
-  host manifest; your download database/config/logs under `%LOCALAPPDATA%\Flit` are kept.
+  extension is the only browser step; no extension ID copy/paste is needed. Reinstalling or
+  upgrading preserves any extra extension ID saved in Flit Settings.
+- Checks helper exit codes and warns if folder seeding or browser-host registration could not
+  complete, instead of silently reporting success.
+- Uninstall removes the app, shortcuts, startup value (even if you enabled startup later from
+  Settings), browser host registry keys and the native host manifest; your
+  download database/config/logs under `%LOCALAPPDATA%\Flit` are kept.
 
 ### Portable folder
 
@@ -143,6 +151,31 @@ stay together, and the portable folder still keeps its database/config/logs in
   **Default Torrents** to reset.
 - Command line / shortcuts: `flit.exe <URL|magnet|file.torrent>` hands the link to the running
   instance (or starts Flit), and `flit.exe --tray` starts hidden in the notification area.
+- **Specific folder fields** in every add dialog require a full folder path; use **Browse…** or
+  enter an absolute path such as `D:\Downloads`. Empty or relative paths are rejected instead of
+  silently falling back to the default folder.
+
+### Existing files and overwrite prompts
+
+- **Normal HTTP/HTTPS downloads:** if a file with the target name already exists, Flit pauses
+  before overwriting and asks whether to **Overwrite existing** or **Keep both**. *Keep both*
+  saves alongside the existing file using the next numbered name (`Name (1).ext`, `Name (2).ext`,
+  …). The prompt appears for add dialogs, browser captures, CLI/second-instance links, queued
+  items, and when a matching file appears while a download is still running.
+- **Overwrite is safe until completion:** the existing file is left untouched while the new
+  download is written to a `.flit.part` file; it is replaced atomically only after the new download
+  completes successfully. Cancelling or failing the download leaves the original file intact.
+- **Part files are reserved atomically:** two same-name downloads cannot share or truncate each
+  other's part file, and finalizing never replaces an existing file unless you explicitly chose
+  *Overwrite*.
+- **Waiting items** show status **Needs decision**. Right-click the row and choose **Resolve
+  conflict…** to bring the prompt back if you closed it with *Decide later*.
+- **Torrents:** Flit checks the selected output files before adding and lists any existing files.
+  Nothing is overwritten unless you explicitly click **Overwrite existing files**; you can instead
+  change the destination folder. A torrent that collides while queued also waits in the
+  **Needs decision** state with the same choices.
+- Both conflict choices are remembered on the download record so retries and resumes do not ask
+  again.
 
 ### Download list
 
@@ -160,7 +193,8 @@ stay together, and the portable folder still keeps its database/config/logs in
   has Open Flit, Pause all, Resume all, and Exit.
 - **Start with Windows:** Settings → *Start Flit with Windows* writes the per-user startup entry
   (`flit.exe --tray`). The installer also offers this as a task; both point at the installed
-  `flit.exe`.
+  `flit.exe`. Flit reconciles this setting with the actual Windows startup entry on launch, and the
+  uninstaller removes the entry even if it was enabled later from Settings.
 
 ### Scheduler
 
@@ -215,7 +249,8 @@ downloads into category folders by file type. Default categories and folders:
   ratio limit and/or a time limit. A completed torrent frees its queue slot; seeding (if enabled)
   continues independently, and a scheduled shutdown/sleep/exit will stop seeding.
 - Duplicate torrents are detected by info hash; adding one that is already in the list fails the
-  duplicate row with a clear message instead of creating two copies.
+  duplicate row with a clear message instead of creating two copies. Removing a duplicate that is
+  still being added never deletes the already-managed torrent or its files.
 - Runtime per-torrent rate limits are not exposed in the UI yet; global HTTP download limits and
   per-HTTP-download limits are supported.
 
@@ -252,7 +287,9 @@ What the extension does:
 
 - **Automatic download capture** (default on, toggle in the extension popup): HTTP(S) downloads
   are handed to Flit and cancelled in the browser only after Flit accepts the handoff. If Flit
-  is not running, the browser keeps the download.
+  is not running, the browser keeps the download. Handoffs carry an idempotency key and retry once
+  after a timeout so a slow response does not create a duplicate download; if the target filename
+  already exists, Flit accepts the handoff into the **Needs decision** prompt described above.
 - **Right-click → Download with Flit** on links and media.
 - **Send page links to Flit** from the page context menu or popup: collects links on the page
   and opens Flit's **Add Links** picker filled in with those links.
@@ -276,8 +313,16 @@ without it.
 | Category folders | `<root>\Video`, `Music`, `Compressed`, `Images`, `Documents`, `Programs`, `Other` |
 | Torrents folder | `<root>\Torrents` (always the default for torrents) |
 
-Settings changed in the UI are saved to `config.toml`. Proxy authentication, per-site logins and
-full browser profiles are not implemented in v0.1.
+Settings changed in the UI are saved to `config.toml`. If `config.toml` cannot be read, is not
+valid UTF-8, or cannot be parsed, Flit backs up the original to `config.toml.bak` where possible,
+starts with defaults, and shows a visible warning instead of silently discarding the file.
+
+Flit refuses to start with a clear error dialog if its database cannot be opened or read, rather
+than running with temporary in-memory storage. Your downloads are left untouched so you can close
+any other program using the database and try again (or back up `flit.db` before resetting it).
+Folder moves are recorded in a pending-move journal and reconciled on the next start if Flit
+exits or the database write fails mid-move. Proxy authentication, per-site logins and full browser
+profiles are not implemented in v0.1.
 
 ## Development layout
 
@@ -309,9 +354,12 @@ cargo run -p flit-cli -- resume <download-id>
 
 The HTTP engine is tested for multi-segment downloads, fallback for servers without range
 support, chunked unknown-length streams, redirects, truncated ranges, pause/resume, validator
-changes, crash recovery via a killed CLI process, rate limiting and filename/path safety. The
-scheduler is tested for active windows, cross-midnight runs, DST gaps/repeated hours, missed
-one-time runs and countdown policy.
+changes, crash recovery via a killed CLI process, rate limiting and filename/path safety, including
+existing-file Ask/Overwrite/KeepBoth flows, concurrent same-name part reservation, mid-download
+final-name collisions, and pre-cancelled resume checkpoints. Store tests cover v1/v2 schema
+migration, conflict choices and pending-move rows; torrent tests cover existing-output detection
+and path-traversal rejection. The scheduler is tested for active windows, cross-midnight runs, DST
+gaps/repeated hours, missed one-time runs and countdown policy.
 
 ## Limitations (v0.1)
 

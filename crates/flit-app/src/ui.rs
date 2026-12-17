@@ -11,12 +11,13 @@ use eframe::egui::{
 };
 use egui_extras::{Column, TableBuilder};
 use flit_core::{
-    default_categories, normalize_extension, parse_extension_list, resolve_download_folder,
-    sanitize_folder_name, AfterFinish, CategoryRule, DownloadKind, DownloadRecord, DownloadStatus,
-    QueueRecord, ScheduleStart, Settings, ThemePreference,
+    default_categories, next_available_filename, normalize_extension, parse_extension_list,
+    resolve_download_folder, sanitize_folder_name, AfterFinish, CategoryRule, ConflictResolution,
+    DownloadKind, DownloadRecord, DownloadStatus, QueueRecord, ScheduleStart, Settings,
+    ThemePreference,
 };
 use flit_http::{build_client, probe_url};
-use flit_torrent::{TorrentInput, TorrentPreview};
+use flit_torrent::{existing_output_files, TorrentInput, TorrentPreview};
 use uuid::Uuid;
 
 use crate::service::{
@@ -49,9 +50,17 @@ enum RowAction {
     Details(Uuid),
     Remove(Uuid, bool),
     CopyUrl(Uuid),
+    ResolveConflict(Uuid),
 }
 
-type TorrentSubmit = (TorrentInput, Option<Vec<usize>>, Option<String>, bool);
+#[derive(Clone)]
+struct TorrentSubmit {
+    input: TorrentInput,
+    selected_files: Option<Vec<usize>>,
+    filename: Option<String>,
+    start_now: bool,
+    overwrite_existing: bool,
+}
 
 struct DeleteConfirm {
     id: Uuid,
@@ -145,6 +154,7 @@ struct LinkPickerState {
     specific_dir: String,
     queue_id: i64,
     source_note: String,
+    error: Option<String>,
     candidates: Vec<LinkCandidate>,
     next_id: usize,
     filter_text: String,
@@ -166,6 +176,7 @@ impl LinkPickerState {
             specific_dir: String::new(),
             queue_id: 1,
             source_note: String::new(),
+            error: None,
             candidates: Vec::new(),
             next_id: 1,
             filter_text: String::new(),
@@ -191,6 +202,8 @@ struct TorrentDialogState {
     error: Option<String>,
     selected: HashSet<usize>,
     input: Option<TorrentInput>,
+    conflicts: Vec<PathBuf>,
+    pending_submit: Option<TorrentSubmit>,
 }
 
 impl TorrentDialogState {
@@ -206,6 +219,8 @@ impl TorrentDialogState {
             error: None,
             selected: HashSet::new(),
             input: None,
+            conflicts: Vec::new(),
+            pending_submit: None,
         }
     }
 }
@@ -316,6 +331,7 @@ pub struct FlitApp {
     detail_id: Option<Uuid>,
     detail_limit_kbps: String,
     detail_limit_for: Option<Uuid>,
+    conflict_dismissed: HashSet<Uuid>,
 }
 
 impl FlitApp {
@@ -383,6 +399,7 @@ impl FlitApp {
             detail_id: None,
             detail_limit_kbps: "0".to_string(),
             detail_limit_for: None,
+            conflict_dismissed: HashSet::new(),
         }
     }
 
@@ -481,6 +498,7 @@ impl FlitApp {
     }
 
     fn start_link_parse(&mut self, snap: &UiSnapshot) {
+        self.links.error = None;
         let urls = extract_links(&self.links.raw_text);
         let existing: HashSet<String> = snap
             .downloads
@@ -1247,6 +1265,12 @@ impl FlitApp {
                                 action = RowAction::Details(id);
                                 ui.close();
                             }
+                            if d.record.status == DownloadStatus::NeedsDecision
+                                && ui.button("Resolve conflict…").clicked()
+                            {
+                                action = RowAction::ResolveConflict(id);
+                                ui.close();
+                            }
                             if d.record.status == DownloadStatus::Completed
                                 && ui.button("Open file").clicked()
                             {
@@ -1336,6 +1360,9 @@ impl FlitApp {
                         ui.ctx().copy_text(d.record.url.clone());
                     }
                 }
+                RowAction::ResolveConflict(id) => {
+                    self.conflict_dismissed.remove(&id);
+                }
             }
         });
     }
@@ -1353,6 +1380,8 @@ impl FlitApp {
         self.torrent.error = None;
         self.torrent.selected.clear();
         self.torrent.input = None;
+        self.torrent.conflicts.clear();
+        self.torrent.pending_submit = None;
         self.torrent.open = true;
     }
 
@@ -1379,6 +1408,16 @@ impl FlitApp {
                 }
             }
         };
+        let out = self.torrent.dest_dir.trim().to_string();
+        if out.is_empty() {
+            self.torrent.error = Some("Choose a folder for this torrent.".into());
+            return;
+        }
+        if !Path::new(&out).is_absolute() {
+            self.torrent.error =
+                Some("Enter a full folder path for this torrent (use Browse…).".into());
+            return;
+        }
         self.torrent.input = Some(input.clone());
         self.next_token += 1;
         let token = self.next_token;
@@ -1387,7 +1426,8 @@ impl FlitApp {
         self.torrent.preview = None;
         self.torrent.error = None;
         self.torrent.selected.clear();
-        let out = self.torrent.dest_dir.trim().to_string();
+        self.torrent.conflicts.clear();
+        self.torrent.pending_submit = None;
         self.handle.send(Command::PreviewTorrent {
             token,
             input,
@@ -1548,6 +1588,18 @@ impl FlitApp {
                     // per-item dest_dir, not the command-level folder).
                     let organize = state.dest_mode == DestinationMode::Auto;
                     let specific = state.dest_dir.trim().to_string();
+                    let dest_error = if organize {
+                        None
+                    } else if specific.is_empty() {
+                        Some("Choose a folder for Specific folder mode.".to_string())
+                    } else if !Path::new(&specific).is_absolute() {
+                        Some(
+                            "Enter a full folder path for Specific folder mode (use Browse…)."
+                                .to_string(),
+                        )
+                    } else {
+                        None
+                    };
                     ui.horizontal(|ui| {
                         let can_add = !state.url.trim().is_empty();
                         if ui
@@ -1561,6 +1613,8 @@ impl FlitApp {
                             {
                                 state.error =
                                     Some("Enter an http://, https:// or magnet: link.".into());
+                            } else if let Some(err) = dest_error.clone() {
+                                state.error = Some(err);
                             } else {
                                 let filename = state.filename.trim().to_string();
                                 submit = Some((
@@ -1594,6 +1648,8 @@ impl FlitApp {
                             {
                                 state.error =
                                     Some("Enter an http://, https:// or magnet: link.".into());
+                            } else if let Some(err) = dest_error.clone() {
+                                state.error = Some(err);
                             } else {
                                 let filename = state.filename.trim().to_string();
                                 submit = Some((
@@ -2101,6 +2157,24 @@ impl FlitApp {
                     ui.add_space(3.0);
                     let selected_count = state.candidates.iter().filter(|c| c.selected).count();
                     let queued_probes = state.probe_queue.len() + state.in_flight.len();
+                    let dest_error = if state.dest_mode == DestinationMode::Specific {
+                        let dir = state.specific_dir.trim();
+                        if dir.is_empty() {
+                            Some("Choose a folder for Specific folder mode.".to_string())
+                        } else if !Path::new(dir).is_absolute() {
+                            Some(
+                                "Enter a full folder path for Specific folder mode (use Browse…)."
+                                    .to_string(),
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(err) = &state.error {
+                        ui.label(RichText::new(err).color(RED).size(12.0));
+                    }
                     ui.horizontal(|ui| {
                         if ui
                             .add_enabled(
@@ -2111,33 +2185,41 @@ impl FlitApp {
                             )
                             .clicked()
                         {
-                            action = Some((
-                                collect_selected(
-                                    &state.candidates,
-                                    &state.session_headers,
-                                    &snap.settings,
-                                    state.dest_mode,
-                                    &state.specific_dir,
-                                ),
-                                true,
-                            ));
-                            close = true;
+                            if let Some(err) = dest_error.clone() {
+                                state.error = Some(err);
+                            } else {
+                                action = Some((
+                                    collect_selected(
+                                        &state.candidates,
+                                        &state.session_headers,
+                                        &snap.settings,
+                                        state.dest_mode,
+                                        &state.specific_dir,
+                                    ),
+                                    true,
+                                ));
+                                close = true;
+                            }
                         }
                         if ui
                             .add_enabled(selected_count > 0, egui::Button::new("Download Later"))
                             .clicked()
                         {
-                            action = Some((
-                                collect_selected(
-                                    &state.candidates,
-                                    &state.session_headers,
-                                    &snap.settings,
-                                    state.dest_mode,
-                                    &state.specific_dir,
-                                ),
-                                false,
-                            ));
-                            close = true;
+                            if let Some(err) = dest_error.clone() {
+                                state.error = Some(err);
+                            } else {
+                                action = Some((
+                                    collect_selected(
+                                        &state.candidates,
+                                        &state.session_headers,
+                                        &snap.settings,
+                                        state.dest_mode,
+                                        &state.specific_dir,
+                                    ),
+                                    false,
+                                ));
+                                close = true;
+                            }
                         }
                         if queued_probes > 0 {
                             ui.add(egui::Spinner::new().size(14.0));
@@ -2195,6 +2277,8 @@ impl FlitApp {
                             self.torrent.selected = preview.files.iter().map(|f| f.index).collect();
                             self.torrent.preview = Some(preview);
                             self.torrent.error = None;
+                            self.torrent.conflicts.clear();
+                            self.torrent.pending_submit = None;
                         }
                         Some(Err(e)) => {
                             self.torrent.error = Some(e);
@@ -2238,6 +2322,7 @@ impl FlitApp {
                             }
                         }
                     });
+                    let dest_before = state.dest_dir.clone();
                     egui::Grid::new("torrent_dest_grid")
                         .num_columns(2)
                         .spacing([10.0, 7.0])
@@ -2276,6 +2361,10 @@ impl FlitApp {
                             queue_combo(ui, "torrent_queue", &snap.queues, &mut state.queue_id);
                             ui.end_row();
                         });
+                    if state.dest_dir != dest_before {
+                        state.conflicts.clear();
+                        state.pending_submit = None;
+                    }
                     ui.add_space(6.0);
                     // A prominent load button avoids relying on Enter in the single-line field.
                     ui.horizontal(|ui| {
@@ -2322,9 +2411,13 @@ impl FlitApp {
                         ui.horizontal(|ui| {
                             if ui.button("Select all").clicked() {
                                 state.selected = preview.files.iter().map(|f| f.index).collect();
+                                state.conflicts.clear();
+                                state.pending_submit = None;
                             }
                             if ui.button("Select none").clicked() {
                                 state.selected.clear();
+                                state.conflicts.clear();
+                                state.pending_submit = None;
                             }
                             ui.label(
                                 RichText::new(format!("{} of {} selected", state.selected.len(), preview.files.len()))
@@ -2341,6 +2434,8 @@ impl FlitApp {
                                     ui.horizontal(|ui| {
                                         let mut checked = state.selected.contains(&file.index);
                                         if ui.checkbox(&mut checked, "").changed() {
+                                            state.conflicts.clear();
+                                            state.pending_submit = None;
                                             if checked {
                                                 state.selected.insert(file.index);
                                             } else {
@@ -2368,7 +2463,13 @@ impl FlitApp {
                                 .add_enabled(can_add, primary_button(&format!("Download Selected ({})", state.selected.len())))
                                 .clicked()
                             {
-                                if let Some(input) = state.input.clone() {
+                                let dest = state.dest_dir.trim().to_string();
+                                if dest.is_empty() || !Path::new(&dest).is_absolute() {
+                                    state.error = Some(
+                                        "Enter a full folder path for this torrent (use Browse…)."
+                                            .into(),
+                                    );
+                                } else if let Some(input) = state.input.clone() {
                                     let selected_files = if state.selected.len() == preview.files.len() {
                                         None
                                     } else {
@@ -2376,15 +2477,43 @@ impl FlitApp {
                                         list.sort_unstable();
                                         Some(list)
                                     };
-                                    submit = Some((input, selected_files, Some(preview.name.clone()), true));
-                                    close = true;
+                                    let conflicts = existing_output_files(
+                                        preview,
+                                        Path::new(&dest),
+                                        selected_files.as_deref(),
+                                    );
+                                    if conflicts.is_empty() {
+                                        submit = Some(TorrentSubmit {
+                                            input,
+                                            selected_files,
+                                            filename: Some(preview.name.clone()),
+                                            start_now: true,
+                                            overwrite_existing: false,
+                                        });
+                                        close = true;
+                                    } else {
+                                        state.conflicts = conflicts;
+                                        state.pending_submit = Some(TorrentSubmit {
+                                            input,
+                                            selected_files,
+                                            filename: Some(preview.name.clone()),
+                                            start_now: true,
+                                            overwrite_existing: true,
+                                        });
+                                    }
                                 }
                             }
                             if ui
                                 .add_enabled(can_add, egui::Button::new("Download Later"))
                                 .clicked()
                             {
-                                if let Some(input) = state.input.clone() {
+                                let dest = state.dest_dir.trim().to_string();
+                                if dest.is_empty() || !Path::new(&dest).is_absolute() {
+                                    state.error = Some(
+                                        "Enter a full folder path for this torrent (use Browse…)."
+                                            .into(),
+                                    );
+                                } else if let Some(input) = state.input.clone() {
                                     let selected_files = if state.selected.len() == preview.files.len() {
                                         None
                                     } else {
@@ -2392,11 +2521,84 @@ impl FlitApp {
                                         list.sort_unstable();
                                         Some(list)
                                     };
-                                    submit = Some((input, selected_files, Some(preview.name.clone()), false));
-                                    close = true;
+                                    let conflicts = existing_output_files(
+                                        preview,
+                                        Path::new(&dest),
+                                        selected_files.as_deref(),
+                                    );
+                                    if conflicts.is_empty() {
+                                        submit = Some(TorrentSubmit {
+                                            input,
+                                            selected_files,
+                                            filename: Some(preview.name.clone()),
+                                            start_now: false,
+                                            overwrite_existing: false,
+                                        });
+                                        close = true;
+                                    } else {
+                                        state.conflicts = conflicts;
+                                        state.pending_submit = Some(TorrentSubmit {
+                                            input,
+                                            selected_files,
+                                            filename: Some(preview.name.clone()),
+                                            start_now: false,
+                                            overwrite_existing: true,
+                                        });
+                                    }
                                 }
                             }
                         });
+                        if !state.conflicts.is_empty() {
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.label(
+                                RichText::new(format!(
+                                    "These files already exist in {}:",
+                                    state.dest_dir.trim()
+                                ))
+                                .color(RED)
+                                .strong(),
+                            );
+                            for path in state.conflicts.iter().take(8) {
+                                ui.label(
+                                    RichText::new(format!("  {}", path.display()))
+                                        .size(11.5)
+                                        .color(RED),
+                                );
+                            }
+                            if state.conflicts.len() > 8 {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "  … and {} more",
+                                        state.conflicts.len() - 8
+                                    ))
+                                    .size(11.5)
+                                    .color(RED),
+                                );
+                            }
+                            ui.label(
+                                RichText::new(
+                                    "Flit won't overwrite them unless you confirm. Change the folder above, or overwrite them explicitly.",
+                                )
+                                .size(11.5)
+                                .color(ui.visuals().weak_text_color()),
+                            );
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(egui::Button::new("Overwrite existing files").fill(RED))
+                                    .clicked()
+                                {
+                                    if let Some(pending) = state.pending_submit.take() {
+                                        submit = Some(pending);
+                                        close = true;
+                                    }
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    state.conflicts.clear();
+                                    state.pending_submit = None;
+                                }
+                            });
+                        }
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -2411,14 +2613,15 @@ impl FlitApp {
         if want_load {
             self.submit_torrent_preview();
         }
-        if let Some((input, selected, filename, start_now)) = submit {
+        if let Some(submit) = submit {
             self.handle.send(Command::AddTorrent {
-                input,
+                input: submit.input,
                 output_dir: Some(self.torrent.dest_dir.trim().to_string()),
                 queue_id: Some(self.torrent.queue_id),
-                selected_files: selected,
-                filename,
-                start_now,
+                selected_files: submit.selected_files,
+                filename: submit.filename,
+                start_now: submit.start_now,
+                overwrite_existing: submit.overwrite_existing,
             });
         }
         if close || !open {
@@ -2470,6 +2673,157 @@ impl FlitApp {
             }
         } else if cancel {
             self.delete_confirm = None;
+        }
+    }
+
+    fn show_conflict_window(&mut self, ctx: &egui::Context, snap: &UiSnapshot) {
+        let still_pending: HashSet<Uuid> = snap
+            .downloads
+            .iter()
+            .filter(|d| d.record.status == DownloadStatus::NeedsDecision)
+            .map(|d| d.record.id)
+            .collect();
+        self.conflict_dismissed
+            .retain(|id| still_pending.contains(id));
+        let Some(d) = snap.downloads.iter().find(|d| {
+            d.record.status == DownloadStatus::NeedsDecision
+                && !self.conflict_dismissed.contains(&d.record.id)
+        }) else {
+            return;
+        };
+        let id = d.record.id;
+        let rec = d.record.clone();
+        let mut open = true;
+        let mut dismiss = false;
+        let mut command: Option<Command> = None;
+        egui::Window::new("File already exists")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(480.0)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(display_name(&rec)).size(15.5).strong());
+                ui.add_space(2.0);
+                if rec.kind == DownloadKind::Torrent {
+                    ui.label(
+                        RichText::new(format!(
+                            "Some files in this torrent already exist in {}:",
+                            rec.save_dir
+                        ))
+                        .size(12.0),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add(egui::Button::new("Overwrite existing files").fill(RED))
+                            .clicked()
+                        {
+                            command = Some(Command::ResolveConflict {
+                                id,
+                                resolution: ConflictResolution::Overwrite,
+                            });
+                        }
+                        if ui
+                            .button("Change folder…")
+                            .on_hover_text("Choose a different destination folder for this torrent")
+                            .clicked()
+                        {
+                            if let Some(folder) = pick_folder(&rec.save_dir) {
+                                command = Some(Command::ChangeDownloadFolder { id, folder });
+                            }
+                        }
+                        if ui.button("Decide later").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Flit will not overwrite existing files unless you confirm.",
+                        )
+                        .size(11.5)
+                        .color(ui.visuals().weak_text_color()),
+                    );
+                    if let Some(err) = &rec.error {
+                        egui::ScrollArea::vertical()
+                            .id_salt("torrent_conflict_files")
+                            .max_height(120.0)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(err)
+                                        .size(11.0)
+                                        .color(ui.visuals().weak_text_color()),
+                                );
+                            });
+                    }
+                } else {
+                    let dir = Path::new(&rec.save_dir);
+                    let keep_both = next_available_filename(dir, &rec.filename);
+                    let existing = dir.join(&rec.filename);
+                    let text = if rec.conflict_complete {
+                        format!(
+                            "“{}” finished downloading, but a file with that name already exists.",
+                            rec.filename
+                        )
+                    } else {
+                        format!("A file named “{}” already exists.", rec.filename)
+                    };
+                    ui.label(RichText::new(text).size(12.0));
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add(egui::Button::new("Overwrite existing").fill(RED))
+                            .clicked()
+                        {
+                            command = Some(Command::ResolveConflict {
+                                id,
+                                resolution: ConflictResolution::Overwrite,
+                            });
+                        }
+                        if ui
+                            .add(primary_button("Keep both"))
+                            .on_hover_text("Save alongside the existing file with a numbered name")
+                            .clicked()
+                        {
+                            command = Some(Command::ResolveConflict {
+                                id,
+                                resolution: ConflictResolution::KeepBoth,
+                            });
+                        }
+                        if ui.button("Decide later").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("Existing file: {}", existing.display()))
+                            .size(11.0)
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Keep both saves as: {}",
+                            dir.join(&keep_both).display()
+                        ))
+                        .size(11.0)
+                        .color(ui.visuals().weak_text_color()),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Overwrite replaces the existing file only after your download is complete.",
+                        )
+                        .size(11.0)
+                        .color(ui.visuals().weak_text_color()),
+                    );
+                }
+            });
+        if let Some(command) = command {
+            self.conflict_dismissed.remove(&id);
+            self.handle.send(command);
+        }
+        if dismiss || !open {
+            self.conflict_dismissed.insert(id);
         }
     }
 
@@ -3499,6 +3853,7 @@ impl eframe::App for FlitApp {
         self.show_settings_window(&ctx);
         self.show_details_window(&ctx, &snap);
         self.show_delete_confirm(&ctx);
+        self.show_conflict_window(&ctx, &snap);
         self.show_countdown_window(&ctx, &snap);
 
         // Toast notification.
@@ -3796,6 +4151,7 @@ fn status_icon(rec: &DownloadRecord, seeding: bool) -> (&'static str, Color32) {
         DownloadStatus::Completed => ("✓", GREEN),
         DownloadStatus::Downloading | DownloadStatus::Probing => ("↓", ACCENT),
         DownloadStatus::Paused => ("Ⅱ", AMBER),
+        DownloadStatus::NeedsDecision => ("?", AMBER),
         DownloadStatus::Queued => ("…", Color32::from_rgb(100, 116, 139)),
         DownloadStatus::Failed => ("!", RED),
     }
@@ -3820,6 +4176,7 @@ fn status_text(
         DownloadStatus::Probing => ("Connecting", ACCENT),
         DownloadStatus::Downloading => ("Downloading", ACCENT),
         DownloadStatus::Paused => ("Paused", AMBER),
+        DownloadStatus::NeedsDecision => ("Needs decision", AMBER),
         DownloadStatus::Completed => ("Complete", GREEN),
         DownloadStatus::Failed => ("Error", RED),
     }

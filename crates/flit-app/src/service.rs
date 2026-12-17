@@ -3,16 +3,17 @@
 //! The egui UI only sends `Command` values and reads immutable `UiSnapshot`s. Nothing here touches
 //! egui, so the service can be reasoned about and tested independently.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{Local, NaiveTime, Utc};
 use flit_core::{
-    folders_to_create, now_unix, paths, resolve_download_folder, AfterFinish, BrowserCapture,
-    BrowserCollectedLinks, CheckpointData, CollectedLink, DownloadKind, DownloadRecord,
-    DownloadStatus, HttpResume, ProbeInfo, QueueRecord, ScheduleRecord, ScheduleStart, Settings,
+    folders_to_create, now_unix, numbered_filename, paths, rename_no_replace, rename_replace,
+    resolve_download_folder, AfterFinish, BrowserCapture, BrowserCollectedLinks, CheckpointData,
+    CollectedLink, ConflictResolution, DownloadKind, DownloadRecord, DownloadStatus, HttpResume,
+    PendingMove, ProbeInfo, QueueRecord, ScheduleRecord, ScheduleStart, Settings,
 };
 use flit_http::{
     build_client, run_download, DownloadEvent, FolderResolver, HttpOutcome, HttpRequest,
@@ -21,7 +22,10 @@ use flit_http::{
 use flit_platform::PowerControl;
 use flit_scheduler::{validate_schedule, ActionCountdown, ScheduleCommand, ScheduleEngine};
 use flit_store::Store;
-use flit_torrent::{TorrentAdded, TorrentInput, TorrentManager, TorrentPreview, TorrentSnapshot};
+use flit_torrent::{
+    existing_output_files, TorrentAdded, TorrentInput, TorrentManager, TorrentPreview,
+    TorrentSnapshot,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -74,6 +78,8 @@ pub enum Command {
         selected_files: Option<Vec<usize>>,
         filename: Option<String>,
         start_now: bool,
+        /// Only true after the user explicitly confirmed overwriting conflicting files.
+        overwrite_existing: bool,
     },
     PreviewTorrent {
         token: u64,
@@ -118,6 +124,10 @@ pub enum Command {
     ChangeDownloadFolder {
         id: Uuid,
         folder: String,
+    },
+    ResolveConflict {
+        id: Uuid,
+        resolution: ConflictResolution,
     },
     SetDownloadLimit {
         id: Uuid,
@@ -216,9 +226,63 @@ impl UiHandle {
     }
 }
 
-/// Start the background service on `runtime`. Returns the UI handle immediately.
-pub fn spawn_service(runtime: &tokio::runtime::Handle, initial_targets: Vec<String>) -> UiHandle {
-    let initial_settings = Settings::load(&paths::config_path());
+/// Start the background service on `runtime`. Opens and validates the database synchronously so
+/// startup failures can be shown to the user instead of silently running with temporary storage.
+pub fn spawn_service(
+    runtime: &tokio::runtime::Handle,
+    initial_targets: Vec<String>,
+) -> Result<UiHandle, String> {
+    let (initial_settings, settings_warning) = Settings::load_with_warning(&paths::config_path());
+    let db_path = paths::db_path();
+    let store = Store::open(&db_path).map_err(|e| {
+        format!(
+            "Flit could not open its database:\n{}\n\n{e}\n\nYour downloads were not changed. Close any other Flit or backup tool that may be using the database and try again. If the problem continues, back up the database file before resetting it.",
+            db_path.display()
+        )
+    })?;
+    let queues = store.list_queues().map_err(|e| {
+        format!(
+            "Flit could not read its queues from {}: {e}",
+            db_path.display()
+        )
+    })?;
+    let schedules = store.list_schedules().map_err(|e| {
+        format!(
+            "Flit could not read its schedules from {}: {e}",
+            db_path.display()
+        )
+    })?;
+    let mut loaded_records = store.list_downloads().map_err(|e| {
+        format!(
+            "Flit could not read its downloads from {}: {e}",
+            db_path.display()
+        )
+    })?;
+    let pending_moves = store.list_pending_moves().map_err(|e| {
+        format!(
+            "Flit could not read its pending folder moves from {}: {e}",
+            db_path.display()
+        )
+    })?;
+    reconcile_pending_moves(&store, &mut loaded_records, &pending_moves);
+    for rec in &mut loaded_records {
+        // Interrupted downloads come back as Paused so nothing starts unexpectedly on launch.
+        let interrupted = match rec.kind {
+            DownloadKind::Http => matches!(
+                rec.status,
+                DownloadStatus::Probing | DownloadStatus::Downloading
+            ),
+            DownloadKind::Torrent => rec.status == DownloadStatus::Downloading,
+        };
+        if interrupted {
+            rec.status = DownloadStatus::Paused;
+            rec.error = None;
+            if let Err(e) = store.update_download(rec) {
+                tracing::warn!("could not persist interrupted status for {}: {e}", rec.id);
+            }
+        }
+    }
+
     let state = Arc::new(Mutex::new(Arc::new(UiSnapshot::blank(initial_settings))));
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let handle = UiHandle {
@@ -226,10 +290,54 @@ pub fn spawn_service(runtime: &tokio::runtime::Handle, initial_targets: Vec<Stri
         commands: cmd_tx.clone(),
     };
     runtime.spawn(async move {
-        let service = AppService::new(cmd_tx, cmd_rx, state).await;
+        let service = AppService::new(
+            cmd_tx,
+            cmd_rx,
+            state,
+            store,
+            queues,
+            schedules,
+            loaded_records,
+            settings_warning,
+        )
+        .await;
         service.run(initial_targets).await;
     });
-    handle
+    Ok(handle)
+}
+
+fn reconcile_pending_moves(
+    store: &Store,
+    records: &mut [DownloadRecord],
+    pending_moves: &[PendingMove],
+) {
+    for pending in pending_moves {
+        let Some(rec) = records.iter_mut().find(|r| r.id == pending.download_id) else {
+            let _ = store.clear_pending_move(pending.download_id);
+            continue;
+        };
+        let new_part = Path::new(&pending.new_dir).join(format!("{}.flit.part", pending.filename));
+        let old_part = Path::new(&pending.old_dir).join(format!("{}.flit.part", pending.filename));
+        let mut changed = false;
+        if rec.save_dir == pending.old_dir && new_part.exists() && !old_part.exists() {
+            rec.save_dir = pending.new_dir.clone();
+            rec.auto_organize = false;
+            changed = true;
+        }
+        if changed {
+            match store.update_download(rec) {
+                Ok(()) => {}
+                Err(e) => {
+                    tracing::error!(
+                        "could not reconcile pending move for {}: {e}",
+                        pending.download_id
+                    );
+                    continue;
+                }
+            }
+        }
+        let _ = store.clear_pending_move(pending.download_id);
+    }
 }
 
 #[derive(Default)]
@@ -244,6 +352,8 @@ struct DownloadRuntime {
     removed_delete_file: bool,
     /// True while a background task is moving the partial file to another folder.
     folder_move_pending: bool,
+    /// When a NeedsDecision outcome had all bytes already downloaded, only finalization remains.
+    conflict_complete: bool,
     cleanup_dir: Option<PathBuf>,
     cleanup_filename: Option<String>,
     speed_bps: u64,
@@ -270,7 +380,7 @@ enum ServiceEvent {
     },
     TorrentAdded {
         id: Uuid,
-        result: Result<TorrentAdded, String>,
+        result: Result<TorrentAdded, TorrentAddError>,
     },
     TorrentPreviewDone {
         token: u64,
@@ -312,50 +422,26 @@ struct AppService {
     focus_request_id: u64,
     torrent_preview: Option<TorrentPreviewUi>,
     shutting_down: bool,
+    recent_ipc_requests: VecDeque<String>,
 }
 
 impl AppService {
+    #[allow(clippy::too_many_arguments)]
     async fn new(
         commands_tx: mpsc::UnboundedSender<Command>,
         cmd_rx: mpsc::UnboundedReceiver<Command>,
         snapshot: Arc<Mutex<Arc<UiSnapshot>>>,
+        store: Store,
+        queues: Vec<QueueRecord>,
+        schedules: Vec<ScheduleRecord>,
+        loaded_records: Vec<DownloadRecord>,
+        settings_warning: Option<String>,
     ) -> Self {
         let settings = Settings::load(&paths::config_path());
-        let db_path = paths::db_path();
-        let mut startup_notice: Option<String> = None;
-        let store = match Store::open(&db_path) {
-            Ok(store) => store,
-            Err(e) => {
-                tracing::error!("could not open database {}: {e}", db_path.display());
-                startup_notice = Some(format!(
-                    "Could not open the database ({}). Running with temporary storage for this session.",
-                    e
-                ));
-                Store::open_in_memory().unwrap_or_else(|in_mem_err| {
-                    panic!("could not create in-memory store: {in_mem_err}")
-                })
-            }
-        };
-
-        let queues = store.list_queues().unwrap_or_default();
-        let schedules = store.list_schedules().unwrap_or_default();
-        let loaded_records = store.list_downloads().unwrap_or_default();
+        let startup_notice: Option<String> = settings_warning;
         let mut records = HashMap::new();
         let mut runtime = HashMap::new();
-        for mut rec in loaded_records {
-            // Interrupted downloads come back as Paused so nothing starts unexpectedly on launch.
-            let interrupted = match rec.kind {
-                DownloadKind::Http => matches!(
-                    rec.status,
-                    DownloadStatus::Probing | DownloadStatus::Downloading
-                ),
-                DownloadKind::Torrent => rec.status == DownloadStatus::Downloading,
-            };
-            if interrupted {
-                rec.status = DownloadStatus::Paused;
-                rec.error = None;
-                let _ = store.update_download(&rec);
-            }
+        for rec in loaded_records {
             let rec_id = rec.id;
             records.insert(rec_id, rec);
             runtime.insert(rec_id, DownloadRuntime::default());
@@ -406,11 +492,21 @@ impl AppService {
             focus_request_id: 0,
             torrent_preview: None,
             shutting_down: false,
+            recent_ipc_requests: VecDeque::new(),
         };
 
         // Make sure every known queue has a runtime state entry.
         for queue in service.queues.clone() {
             service.queue_running.insert(queue.id, false);
+        }
+        // Keep the startup preference in sync with the actual Windows Run entry (installer task,
+        // manual edits, etc.) so Settings never lies about whether Flit starts with Windows.
+        let actual_startup = flit_platform::is_start_with_windows_enabled();
+        if service.settings.start_with_windows != actual_startup {
+            service.settings.start_with_windows = actual_startup;
+            if let Err(e) = service.settings.save(&paths::config_path()) {
+                tracing::warn!("could not save reconciled startup setting: {e}");
+            }
         }
         if let Some(text) = startup_notice {
             service.set_notice(text, true);
@@ -589,6 +685,7 @@ impl AppService {
                 selected_files,
                 filename,
                 start_now,
+                overwrite_existing,
             } => {
                 if self.add_torrent_record(
                     input,
@@ -597,6 +694,7 @@ impl AppService {
                     selected_files,
                     filename,
                     start_now,
+                    overwrite_existing,
                 ) {
                     self.pump_queues();
                     self.finalize_idle_queues();
@@ -777,6 +875,14 @@ impl AppService {
             }
             Command::ChangeDownloadFolder { id, folder } => {
                 self.change_download_folder(id, &folder);
+                self.pump_queues();
+                self.finalize_idle_queues();
+                self.publish_snapshot();
+            }
+            Command::ResolveConflict { id, resolution } => {
+                self.resolve_conflict(id, resolution);
+                self.pump_queues();
+                self.finalize_idle_queues();
                 self.publish_snapshot();
             }
             Command::SetDownloadLimit { id, bytes_per_sec } => {
@@ -791,8 +897,12 @@ impl AppService {
                 self.publish_snapshot();
             }
             Command::Ipc { request, reply } => {
-                let response = self.handle_ipc(request);
-                let _ = reply.send(response);
+                // If the client timed out before this command was processed, do not perform
+                // side effects that the caller no longer expects (e.g. duplicate browser capture).
+                if !reply.is_closed() {
+                    let response = self.handle_ipc(request);
+                    let _ = reply.send(response);
+                }
             }
             Command::Shutdown => {
                 self.begin_shutdown();
@@ -954,10 +1064,24 @@ impl AppService {
             .filter(|id| self.queues.iter().any(|q| q.id == *id))
             .unwrap_or(default_queue_id);
         let root = self.settings.default_save_dir.trim().to_string();
-        let specific_base = dest_dir
-            .map(|d| d.trim().to_string())
-            .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| root.clone());
+        let specific_base = match dest_dir {
+            Some(raw) => {
+                let dir = raw.trim().to_string();
+                if dir.is_empty() {
+                    self.set_notice("Choose a folder for Specific folder mode.", true);
+                    return 0;
+                }
+                if !Path::new(&dir).is_absolute() {
+                    self.set_notice(
+                        "Specific folder must be a full folder path (use Browse…).",
+                        true,
+                    );
+                    return 0;
+                }
+                dir
+            }
+            None => root.clone(),
+        };
         let mut next_pos = self
             .records
             .values()
@@ -993,9 +1117,24 @@ impl AppService {
             } else {
                 filename
             };
-            let override_dir = item_dest_dir
-                .map(|d| d.trim().to_string())
-                .filter(|d| !d.is_empty());
+            let override_dir = match item_dest_dir {
+                Some(raw) => {
+                    let dir = raw.trim().to_string();
+                    if dir.is_empty() {
+                        self.set_notice("Choose a folder for the download.", true);
+                        continue;
+                    }
+                    if !Path::new(&dir).is_absolute() {
+                        self.set_notice(
+                            "Download folder must be a full folder path (use Browse…).",
+                            true,
+                        );
+                        continue;
+                    }
+                    Some(dir)
+                }
+                None => None,
+            };
             let (save_dir, auto_organize) = if kind == DownloadKind::Torrent {
                 // Torrents always default to <root>\Torrents; they are never sorted by file type.
                 let dir = override_dir.unwrap_or_else(|| {
@@ -1024,6 +1163,8 @@ impl AppService {
                 position: next_pos,
                 status: DownloadStatus::Queued,
                 auto_organize,
+                conflict_resolution: ConflictResolution::Ask,
+                conflict_complete: false,
                 size: None,
                 downloaded: 0,
                 error: None,
@@ -1108,6 +1249,7 @@ impl AppService {
                             None,
                             Some(filename),
                             start_now,
+                            false,
                         );
                     }
                     Err(e) => self.set_notice(format!("Could not read torrent file: {e}"), true),
@@ -1147,9 +1289,19 @@ impl AppService {
     }
 
     fn queue_has_paused(&self, queue_id: i64) -> bool {
+        self.records.iter().any(|(_, rec)| {
+            rec.queue_id == queue_id
+                && matches!(
+                    rec.status,
+                    DownloadStatus::Paused | DownloadStatus::NeedsDecision
+                )
+        })
+    }
+
+    fn queue_has_needs_decision(&self, queue_id: i64) -> bool {
         self.records
             .iter()
-            .any(|(_, rec)| rec.queue_id == queue_id && rec.status == DownloadStatus::Paused)
+            .any(|(_, rec)| rec.queue_id == queue_id && rec.status == DownloadStatus::NeedsDecision)
     }
 
     fn persist(&self, id: Uuid) {
@@ -1157,6 +1309,16 @@ impl AppService {
             if let Err(e) = self.store.update_download(rec) {
                 tracing::error!("could not persist download {id}: {e}");
             }
+        }
+    }
+
+    fn persist_checked(&self, id: Uuid) -> Result<(), String> {
+        if let Some(rec) = self.records.get(&id) {
+            self.store
+                .update_download(rec)
+                .map_err(|e| format!("could not save download: {e}"))
+        } else {
+            Ok(())
         }
     }
 
@@ -1270,6 +1432,7 @@ impl AppService {
                 headers: rt.headers.clone(),
                 resume: rec.resume.clone(),
                 folder_resolver,
+                conflict_resolution: rec.conflict_resolution,
             };
             let cancel = CancellationToken::new();
             let local_limiter = Arc::new(RateLimiter::new(0));
@@ -1283,6 +1446,7 @@ impl AppService {
             rt.last_bytes = rec.downloaded;
             rt.last_time = Some(now);
             rt.segments.clear();
+            rt.conflict_complete = false;
             (request, rec.clone(), cancel, local_limiter)
         };
         if let Err(e) = self.store.update_download(&rec_clone) {
@@ -1324,7 +1488,13 @@ impl AppService {
     }
 
     fn start_torrent(&mut self, id: Uuid) {
-        let (url, save_dir, selected, rec_clone) = {
+        let existing_hashes = self
+            .records
+            .values()
+            .filter(|r| r.id != id)
+            .filter_map(|r| r.torrent_info_hash.clone())
+            .collect::<Vec<_>>();
+        let (url, save_dir, selected, rec_clone, overwrite_confirmed) = {
             let Some(rec) = self.records.get_mut(&id) else {
                 return;
             };
@@ -1349,6 +1519,7 @@ impl AppService {
                 PathBuf::from(&rec.save_dir),
                 rec.torrent_selected_files.clone(),
                 rec.clone(),
+                rec.conflict_resolution == ConflictResolution::Overwrite,
             )
         };
         let _ = self.store.update_download(&rec_clone);
@@ -1360,7 +1531,16 @@ impl AppService {
             Some(1_048_576u64)
         };
         tokio::spawn(async move {
-            let result = run_torrent_add_task(manager, url, save_dir, selected, upload_limit).await;
+            let result = run_torrent_add_task(
+                manager,
+                url,
+                save_dir,
+                selected,
+                upload_limit,
+                overwrite_confirmed,
+                existing_hashes,
+            )
+            .await;
             let _ = events_tx.send(ServiceEvent::TorrentAdded { id, result });
         });
     }
@@ -1532,6 +1712,44 @@ impl AppService {
                 }
                 self.persist(id);
             }
+            HttpOutcome::NeedsDecision {
+                final_path,
+                part_path,
+                complete,
+                probe,
+                checkpoint,
+            } => {
+                let _ = (&final_path, &part_path, &checkpoint);
+                if let Some(rec) = self.records.get_mut(&id) {
+                    if !probe.filename.is_empty() {
+                        rec.filename = probe.filename.clone();
+                    }
+                    rec.status = DownloadStatus::NeedsDecision;
+                    rec.error = None;
+                    rec.finished_at = None;
+                    rec.conflict_complete = complete;
+                    if !complete {
+                        rec.conflict_resolution = ConflictResolution::Ask;
+                    }
+                }
+                if let Some(rt) = self.runtime.get_mut(&id) {
+                    rt.conflict_complete = complete;
+                    rt.retry_at = None;
+                    rt.manual_pause = false;
+                }
+                let filename = self
+                    .records
+                    .get(&id)
+                    .map(|r| r.filename.clone())
+                    .unwrap_or_default();
+                self.persist(id);
+                self.set_notice(
+                    format!(
+                        "“{filename}” already exists. Choose Overwrite or Keep both to continue.",
+                    ),
+                    false,
+                );
+            }
             HttpOutcome::Failed {
                 error,
                 checkpoint,
@@ -1551,6 +1769,137 @@ impl AppService {
         self.pump_queues();
         self.finalize_idle_queues();
         self.publish_snapshot();
+    }
+
+    fn resolve_conflict(&mut self, id: Uuid, resolution: ConflictResolution) {
+        if !matches!(
+            resolution,
+            ConflictResolution::Overwrite | ConflictResolution::KeepBoth
+        ) {
+            return;
+        }
+        let Some(rec_snapshot) = self.records.get(&id).cloned() else {
+            return;
+        };
+        if rec_snapshot.status != DownloadStatus::NeedsDecision {
+            return;
+        }
+        if rec_snapshot.conflict_complete {
+            let dir = PathBuf::from(&rec_snapshot.save_dir);
+            let desired = rec_snapshot.filename.clone();
+            if desired.is_empty() {
+                self.set_notice("The conflicting filename is missing.", true);
+                return;
+            }
+            let part = dir.join(format!("{desired}.flit.part"));
+            if !part.exists() {
+                self.set_notice(
+                    format!(
+                        "The completed part file could not be found at {}. Resume the download to try again.",
+                        part.display()
+                    ),
+                    true,
+                );
+                return;
+            }
+            let moved: Result<(PathBuf, String), String> = match resolution {
+                ConflictResolution::Overwrite => {
+                    let final_path = dir.join(&desired);
+                    match rename_replace(&part, &final_path) {
+                        Ok(()) => Ok((final_path, desired.clone())),
+                        Err(e) => Err(format!("Could not replace {}: {e}", final_path.display())),
+                    }
+                }
+                ConflictResolution::KeepBoth => {
+                    let mut outcome = None;
+                    let mut last_error = None;
+                    for n in 0..10_000u32 {
+                        let candidate = if n == 0 {
+                            desired.clone()
+                        } else {
+                            numbered_filename(&desired, n)
+                        };
+                        let final_path = dir.join(&candidate);
+                        if final_path.exists() {
+                            continue;
+                        }
+                        match rename_no_replace(&part, &final_path) {
+                            Ok(()) => {
+                                outcome = Some((final_path, candidate));
+                                break;
+                            }
+                            Err(e) if final_path.exists() => {
+                                last_error = Some(e);
+                                continue;
+                            }
+                            Err(e) => {
+                                last_error = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    match outcome {
+                        Some(done) => Ok(done),
+                        None => Err(format!(
+                            "Could not move the completed download: {}",
+                            last_error
+                                .map(|e| e.to_string())
+                                .unwrap_or_else(|| "no free filename".to_string())
+                        )),
+                    }
+                }
+                ConflictResolution::Ask => unreachable!(),
+            };
+            match moved {
+                Ok((path, name)) => {
+                    let size = std::fs::metadata(&path)
+                        .map(|m| m.len())
+                        .unwrap_or(rec_snapshot.downloaded);
+                    if let Some(rec) = self.records.get_mut(&id) {
+                        rec.conflict_resolution = resolution;
+                        rec.conflict_complete = false;
+                        rec.status = DownloadStatus::Completed;
+                        rec.filename = name;
+                        rec.final_path = Some(path.to_string_lossy().to_string());
+                        rec.size = Some(size);
+                        rec.downloaded = size;
+                        rec.resume = None;
+                        rec.error = None;
+                        rec.finished_at = Some(now_unix());
+                    }
+                    if let Some(rt) = self.runtime.get_mut(&id) {
+                        rt.conflict_complete = false;
+                        rt.segments.clear();
+                        rt.retry_at = None;
+                        rt.retry_count = 0;
+                        rt.manual_pause = false;
+                    }
+                    self.persist(id);
+                    self.set_notice("Download complete.", false);
+                }
+                Err(e) => self.set_notice(e, true),
+            }
+            return;
+        }
+        // Conflict was found before work started/resumed. Remember the choice and queue the
+        // download so the engine can reserve the right path and proceed without asking again.
+        let qid = rec_snapshot.queue_id;
+        if let Some(rec) = self.records.get_mut(&id) {
+            rec.conflict_resolution = resolution;
+            rec.conflict_complete = false;
+            rec.status = DownloadStatus::Queued;
+            rec.error = None;
+            rec.finished_at = None;
+        }
+        if let Some(rt) = self.runtime.get_mut(&id) {
+            rt.conflict_complete = false;
+            rt.manual_pause = false;
+            rt.retry_at = None;
+            rt.retry_count = 0;
+        }
+        self.persist(id);
+        self.countdown = None;
+        self.queue_running.insert(qid, true);
     }
 
     fn change_download_folder(&mut self, id: Uuid, folder: &str) {
@@ -1619,10 +1968,21 @@ impl AppService {
                     );
                     return;
                 }
+                let new_dir_string = new_dir.to_string_lossy().to_string();
+                let pending = PendingMove {
+                    download_id: id,
+                    old_dir: rec_snapshot.save_dir.clone(),
+                    new_dir: new_dir_string.clone(),
+                    filename: rec_snapshot.filename.clone(),
+                    created_at: now_unix(),
+                };
+                if let Err(e) = self.store.record_pending_move(&pending) {
+                    self.set_notice(format!("Could not record the folder move: {e}"), true);
+                    return;
+                }
                 self.runtime.entry(id).or_default().folder_move_pending = true;
                 self.publish_snapshot();
                 let events_tx = self.events_tx.clone();
-                let new_dir_string = new_dir.to_string_lossy().to_string();
                 tokio::spawn(async move {
                     let old_part_worker = old_part.clone();
                     let new_part_worker = new_part.clone();
@@ -1641,11 +2001,36 @@ impl AppService {
             }
         }
         // No part file to move (queued download, non-resumable record, or torrent not started).
+        let old_save_dir = rec_snapshot.save_dir.clone();
+        let old_auto_organize = rec_snapshot.auto_organize;
+        let was_needs_decision = rec_snapshot.status == DownloadStatus::NeedsDecision;
+        let qid = rec_snapshot.queue_id;
         if let Some(rec) = self.records.get_mut(&id) {
             rec.save_dir = new_dir.to_string_lossy().to_string();
             rec.auto_organize = false;
+            if rec.kind == DownloadKind::Torrent && was_needs_decision {
+                rec.status = DownloadStatus::Queued;
+                rec.conflict_resolution = ConflictResolution::Ask;
+                rec.conflict_complete = false;
+                rec.error = None;
+                rec.finished_at = None;
+            }
         }
-        self.persist(id);
+        if let Some(rt) = self.runtime.get_mut(&id) {
+            rt.manual_pause = false;
+            rt.retry_at = None;
+        }
+        if let Err(e) = self.persist_checked(id) {
+            if let Some(rec) = self.records.get_mut(&id) {
+                rec.save_dir = old_save_dir;
+                rec.auto_organize = old_auto_organize;
+            }
+            self.set_notice(e, true);
+            return;
+        }
+        if was_needs_decision && rec_snapshot.kind == DownloadKind::Torrent {
+            self.queue_running.insert(qid, true);
+        }
         self.set_notice("Download folder changed.", false);
     }
 
@@ -1663,6 +2048,7 @@ impl AppService {
                 .get(&id)
                 .and_then(|rt| rt.cleanup_filename.clone());
             self.runtime.remove(&id);
+            let _ = self.store.clear_pending_move(id);
             // Only touch the destination folder when the move actually succeeded: on a
             // collision/failure the new path may belong to an unrelated pre-existing file.
             let moved = result.is_ok();
@@ -1700,11 +2086,33 @@ impl AppService {
                 if let Some(rec) = self.records.get_mut(&id) {
                     rec.save_dir = new_dir;
                     rec.auto_organize = false;
+                } else {
+                    let _ = self.store.clear_pending_move(id);
+                    self.set_notice("Download folder changed.", false);
+                    self.pump_queues();
+                    self.finalize_idle_queues();
+                    self.publish_snapshot();
+                    return;
                 }
-                self.persist(id);
-                self.set_notice("Download folder changed.", false);
+                match self.persist_checked(id) {
+                    Ok(()) => {
+                        let _ = self.store.clear_pending_move(id);
+                        self.set_notice("Download folder changed.", false);
+                    }
+                    Err(e) => {
+                        // Keep the pending-move journal row so the next startup can reconcile
+                        // the moved part file with the database.
+                        self.set_notice(
+                            format!(
+                                "The partial file was moved, but the new folder could not be saved: {e}. Flit will reconcile it on the next start."
+                            ),
+                            true,
+                        );
+                    }
+                }
             }
             Err(e) => {
+                let _ = self.store.clear_pending_move(id);
                 self.set_notice(format!("Could not move the partial file: {e}"), true);
             }
         }
@@ -1939,6 +2347,7 @@ impl AppService {
     // Torrents
     // ---------------------------------------------------------------------
 
+    #[allow(clippy::too_many_arguments)]
     fn add_torrent_record(
         &mut self,
         input: TorrentInput,
@@ -1947,6 +2356,7 @@ impl AppService {
         selected_files: Option<Vec<usize>>,
         filename: Option<String>,
         start_now: bool,
+        overwrite_existing: bool,
     ) -> bool {
         let default_queue_id = self
             .queues
@@ -1957,15 +2367,27 @@ impl AppService {
         let qid = queue_id
             .filter(|id| self.queues.iter().any(|q| q.id == *id))
             .unwrap_or(default_queue_id);
-        let save_dir = output_dir
-            .map(|d| d.trim().to_string())
-            .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| {
-                PathBuf::from(&self.settings.default_save_dir)
-                    .join("Torrents")
-                    .to_string_lossy()
-                    .to_string()
-            });
+        let save_dir = match output_dir {
+            Some(raw) => {
+                let dir = raw.trim().to_string();
+                if dir.is_empty() {
+                    self.set_notice("Choose a folder for this torrent.", true);
+                    return false;
+                }
+                if !Path::new(&dir).is_absolute() {
+                    self.set_notice(
+                        "Torrent folder must be a full folder path (use Browse…).",
+                        true,
+                    );
+                    return false;
+                }
+                dir
+            }
+            None => PathBuf::from(&self.settings.default_save_dir)
+                .join("Torrents")
+                .to_string_lossy()
+                .to_string(),
+        };
         let selected_files = match selected_files {
             Some(list) if list.is_empty() => {
                 self.set_notice("Select at least one torrent file to download.", true);
@@ -2019,6 +2441,12 @@ impl AppService {
             position: next_pos,
             status: DownloadStatus::Queued,
             auto_organize: false,
+            conflict_resolution: if overwrite_existing {
+                ConflictResolution::Overwrite
+            } else {
+                ConflictResolution::Ask
+            },
+            conflict_complete: false,
             size: None,
             downloaded: 0,
             error: None,
@@ -2072,13 +2500,21 @@ impl AppService {
         });
     }
 
-    fn handle_torrent_added(&mut self, id: Uuid, result: Result<TorrentAdded, String>) {
+    fn handle_torrent_added(&mut self, id: Uuid, result: Result<TorrentAdded, TorrentAddError>) {
         if let Some(rt) = self.runtime.get(&id) {
             if rt.removed {
                 let delete_file = rt.removed_delete_file;
                 self.runtime.remove(&id);
                 if let Ok(added) = result {
-                    self.spawn_torrent_delete(added.info_hash, delete_file);
+                    let owned_elsewhere = self.records.values().any(|r| {
+                        r.id != id
+                            && r.torrent_info_hash.as_deref() == Some(added.info_hash.as_str())
+                    });
+                    // Never delete a torrent that was already managed (owned by another record or
+                    // by a previous session) just because a duplicate add was removed mid-flight.
+                    if !added.already_managed && !owned_elsewhere {
+                        self.spawn_torrent_delete(added.info_hash, delete_file);
+                    }
                 }
                 return;
             }
@@ -2087,9 +2523,33 @@ impl AppService {
             rt.active_task = false;
             rt.cancel = None;
             rt.speed_bps = 0;
+            rt.torrent_slot = false;
         }
         match result {
-            Err(e) => {
+            Err(TorrentAddError::Conflict(paths)) => {
+                let message = format!(
+                    "These files already exist in the destination folder:\n{}",
+                    paths
+                        .iter()
+                        .take(8)
+                        .map(|p| p.to_string_lossy().to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                );
+                if let Some(rec) = self.records.get_mut(&id) {
+                    rec.status = DownloadStatus::NeedsDecision;
+                    rec.conflict_resolution = ConflictResolution::Ask;
+                    rec.conflict_complete = false;
+                    rec.error = Some(message);
+                    rec.finished_at = None;
+                }
+                self.persist(id);
+                self.set_notice(
+                    "Some torrent files already exist. Choose Overwrite existing files or change the folder.",
+                    false,
+                );
+            }
+            Err(TorrentAddError::Other(e)) => {
                 self.handle_download_failure(id, e);
             }
             Ok(added) => {
@@ -2521,7 +2981,11 @@ impl AppService {
             }
         }
         for queue_id in queue_ids {
-            if self.active_slot_count(queue_id) > 0 || self.queue_has_queued(queue_id) {
+            if self.active_slot_count(queue_id) > 0
+                || self.queue_has_queued(queue_id)
+                || (self.queue_running.get(&queue_id).copied().unwrap_or(false)
+                    && self.queue_has_needs_decision(queue_id))
+            {
                 continue;
             }
             if self.queue_running.get(&queue_id).copied().unwrap_or(false) {
@@ -2531,7 +2995,7 @@ impl AppService {
                 if self.queue_has_paused(queue_id) {
                     self.set_notice(
                         format!(
-                            "Scheduled action for “{}” was skipped because some items are paused.",
+                            "Scheduled action for “{}” was skipped because some items are paused or need a decision.",
                             self.queue_name(queue_id)
                         ),
                         false,
@@ -2856,7 +3320,13 @@ impl AppService {
                 self.handle_collected_links(collected);
                 IpcResponse::accepted()
             }
-            IpcRequest::OpenInApp(target) => {
+            IpcRequest::OpenInApp { target, request_id } => {
+                let request_id = request_id.filter(|id| !id.trim().is_empty());
+                if let Some(id) = &request_id {
+                    if self.recent_ipc_requests.iter().any(|seen| seen == id) {
+                        return IpcResponse::accepted();
+                    }
+                }
                 if let Some(target) = target {
                     self.open_target(&target, true);
                     self.pump_queues();
@@ -2866,12 +3336,39 @@ impl AppService {
                     self.focus_request_id = self.focus_request_id.wrapping_add(1);
                     self.publish_snapshot();
                 }
+                if let Some(id) = request_id {
+                    self.remember_ipc_request(id);
+                }
                 IpcResponse::accepted()
             }
         }
     }
 
+    fn remember_ipc_request(&mut self, request_id: String) {
+        const MAX_RECENT_IPC_REQUESTS: usize = 128;
+        if self
+            .recent_ipc_requests
+            .iter()
+            .any(|seen| seen == &request_id)
+        {
+            return;
+        }
+        self.recent_ipc_requests.push_back(request_id);
+        while self.recent_ipc_requests.len() > MAX_RECENT_IPC_REQUESTS {
+            self.recent_ipc_requests.pop_front();
+        }
+    }
+
     fn handle_browser_capture(&mut self, capture: BrowserCapture) -> IpcResponse {
+        let request_id = capture
+            .request_id
+            .clone()
+            .filter(|id| !id.trim().is_empty());
+        if let Some(id) = &request_id {
+            if self.recent_ipc_requests.iter().any(|seen| seen == id) {
+                return IpcResponse::accepted();
+            }
+        }
         let url = capture.url.trim().to_string();
         let lower = url.to_ascii_lowercase();
         let is_magnet = lower.starts_with("magnet:");
@@ -2907,6 +3404,9 @@ impl AppService {
             organize,
         );
         if added > 0 {
+            if let Some(id) = request_id {
+                self.remember_ipc_request(id);
+            }
             self.pump_queues();
             self.finalize_idle_queues();
             self.publish_snapshot();
@@ -2955,10 +3455,10 @@ fn move_part_file_create_new(old_part: &Path, new_part: &Path) -> Result<(), Str
             new_part.display()
         ));
     }
-    match std::fs::rename(old_part, new_part) {
+    match rename_no_replace(old_part, new_part) {
         Ok(()) => Ok(()),
         Err(rename_error) => {
-            if new_part.exists() {
+            if new_part.exists() || rename_error.kind() == std::io::ErrorKind::AlreadyExists {
                 return Err(format!(
                     "A file named {} already exists in the new folder.",
                     new_part.display()
@@ -3057,15 +3557,30 @@ fn segments_progress(checkpoint: &CheckpointData) -> Vec<SegmentProgress> {
         .collect()
 }
 
+enum TorrentAddError {
+    Conflict(Vec<PathBuf>),
+    Other(String),
+}
+
+impl From<String> for TorrentAddError {
+    fn from(value: String) -> Self {
+        Self::Other(value)
+    }
+}
+
 async fn run_torrent_add_task(
     manager: Option<Arc<TorrentManager>>,
     url: String,
     save_dir: PathBuf,
     selected: Option<Vec<usize>>,
     upload_limit_bps: Option<u64>,
-) -> Result<TorrentAdded, String> {
+    overwrite: bool,
+    existing_hashes: Vec<String>,
+) -> Result<TorrentAdded, TorrentAddError> {
     let Some(manager) = manager else {
-        return Err("Torrent engine is not available.".to_string());
+        return Err(TorrentAddError::Other(
+            "Torrent engine is not available.".to_string(),
+        ));
     };
     let lower = url.to_ascii_lowercase();
     let input = if lower.starts_with("magnet:")
@@ -3079,13 +3594,25 @@ async fn run_torrent_add_task(
         match tokio::fs::read(&path).await {
             Ok(bytes) => TorrentInput::Bytes(bytes),
             Err(e) => {
-                return Err(format!(
+                return Err(TorrentAddError::Other(format!(
                     "Could not read torrent file {}: {e}",
                     path.display()
-                ))
+                )))
             }
         }
     };
+    if !overwrite {
+        let preview = manager
+            .preview(&input, &save_dir, Duration::from_secs(90))
+            .await
+            .map_err(|e| TorrentAddError::Other(e.to_string()))?;
+        if !existing_hashes.contains(&preview.info_hash) {
+            let conflicts = existing_output_files(&preview, &save_dir, selected.as_deref());
+            if !conflicts.is_empty() {
+                return Err(TorrentAddError::Conflict(conflicts));
+            }
+        }
+    }
     let mut added = manager
         .add(
             &input,
@@ -3093,10 +3620,11 @@ async fn run_torrent_add_task(
             selected,
             false,
             upload_limit_bps,
+            overwrite,
             Duration::from_secs(120),
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| TorrentAddError::Other(e.to_string()))?;
     // If the engine returned an existing paused torrent (or metadata resolution paused it), make
     // sure a requested start actually starts downloading; seeding is handled separately.
     if added.snapshot.paused && !added.snapshot.finished {

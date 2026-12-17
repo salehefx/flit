@@ -4,7 +4,7 @@
 //! preview metadata and simple lifecycle operations keyed by info hash.
 
 use std::num::NonZeroU32;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -234,6 +234,7 @@ impl TorrentManager {
         selected_files: Option<Vec<usize>>,
         paused: bool,
         upload_limit_bps: Option<u64>,
+        overwrite: bool,
         timeout: Duration,
     ) -> Result<TorrentAdded, TorrentError> {
         std::fs::create_dir_all(output_folder)
@@ -241,7 +242,7 @@ impl TorrentManager {
         let options = AddTorrentOptions {
             paused,
             only_files: selected_files,
-            overwrite: true,
+            overwrite,
             output_folder: Some(output_folder.to_string_lossy().to_string()),
             ratelimits: LimitsConfig {
                 upload_bps: upload_limit_bps
@@ -332,6 +333,53 @@ impl TorrentManager {
     }
 }
 
+/// Return existing output file paths that a torrent add would collide with.
+/// `selected_files` uses the same `TorrentFile.index` values as preview; None means all files.
+/// Paths are resolved relative to `output_folder` using only normal path components
+/// (rejecting parent-directory traversal); existing directories at file paths count as collisions too.
+pub fn existing_output_files(
+    preview: &TorrentPreview,
+    output_folder: &Path,
+    selected_files: Option<&[usize]>,
+) -> Vec<PathBuf> {
+    let mut collisions = Vec::new();
+    for file in &preview.files {
+        if let Some(selected) = selected_files {
+            if !selected.contains(&file.index) {
+                continue;
+            }
+        }
+        let Some(relative) = safe_relative_path(&file.name) else {
+            continue;
+        };
+        let full = output_folder.join(relative);
+        if full.exists() {
+            collisions.push(full);
+        }
+    }
+    collisions.sort();
+    collisions.dedup();
+    collisions
+}
+
+fn safe_relative_path(name: &str) -> Option<PathBuf> {
+    let mut relative = PathBuf::new();
+    let mut had_component = false;
+    for component in name.split(['/', '\\']) {
+        if component.is_empty() || component == "." || component == ".." {
+            return None;
+        }
+        // Reject Windows drive prefixes / alternate data streams, and any other
+        // component that could be interpreted as a path root.
+        if component.contains(':') {
+            return None;
+        }
+        relative.push(component);
+        had_component = true;
+    }
+    had_component.then_some(relative)
+}
+
 fn preview_from_handle(handle: &Arc<ManagedTorrent>) -> TorrentPreview {
     let snapshot = snapshot_from_handle(handle);
     TorrentPreview {
@@ -366,5 +414,147 @@ fn snapshot_from_handle(handle: &Arc<ManagedTorrent>) -> TorrentSnapshot {
         file_progress: stats.file_progress,
         only_files: handle.only_files(),
         output_folder: handle.output_folder().to_string_lossy().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "flit-torrent-test-{}-{}-{id}-{label}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn preview_with_files(names: &[&str]) -> TorrentPreview {
+        TorrentPreview {
+            info_hash: "0".repeat(40),
+            name: "Test".to_string(),
+            total_bytes: names.len() as u64,
+            files: names
+                .iter()
+                .enumerate()
+                .map(|(index, name)| TorrentFile {
+                    index,
+                    name: (*name).to_string(),
+                    length: 1,
+                })
+                .collect(),
+        }
+    }
+
+    fn touch(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"x").unwrap();
+    }
+
+    #[test]
+    fn selected_subset_only_reports_selected_existing_files() {
+        let dir = temp_dir("selected");
+        touch(&dir.join("a.txt"));
+        touch(&dir.join("b.txt"));
+        let preview = preview_with_files(&["a.txt", "b.txt"]);
+
+        assert_eq!(
+            existing_output_files(&preview, &dir, Some(&[1])),
+            vec![dir.join("b.txt")]
+        );
+        assert_eq!(
+            existing_output_files(&preview, &dir, None),
+            vec![dir.join("a.txt"), dir.join("b.txt")]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn single_file_name_detects_collision() {
+        let dir = temp_dir("single");
+        touch(&dir.join("movie.mkv"));
+        let preview = preview_with_files(&["movie.mkv"]);
+
+        assert_eq!(
+            existing_output_files(&preview, &dir, None),
+            vec![dir.join("movie.mkv")]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nested_folder_paths_and_backslash_separators() {
+        let dir = temp_dir("nested");
+        touch(&dir.join("folder").join("inner").join("file.txt"));
+        touch(&dir.join("win").join("deep").join("file.bin"));
+        let preview = preview_with_files(&["folder/inner/file.txt", "win\\deep\\file.bin"]);
+
+        assert_eq!(
+            existing_output_files(&preview, &dir, None),
+            vec![
+                dir.join("folder").join("inner").join("file.txt"),
+                dir.join("win").join("deep").join("file.bin"),
+            ]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn existing_directory_counts_as_collision_and_missing_files_do_not() {
+        let dir = temp_dir("dir");
+        std::fs::create_dir_all(dir.join("existing-dir")).unwrap();
+        let preview = preview_with_files(&["existing-dir", "missing.txt"]);
+
+        assert_eq!(
+            existing_output_files(&preview, &dir, None),
+            vec![dir.join("existing-dir")]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn traversal_entries_do_not_escape_output_folder() {
+        let root = temp_dir("traversal");
+        let output = root.join("output");
+        std::fs::create_dir_all(&output).unwrap();
+        // An existing file outside output_folder that a traversal entry would hit.
+        touch(&root.join("escape.txt"));
+        touch(&output.join("ok.txt"));
+        let preview = preview_with_files(&[
+            "../escape.txt",
+            "..\\escape.txt",
+            "sub/../../escape.txt",
+            "sub/./ok.txt",
+            "C:/escape.txt",
+            "",
+            "ok.txt",
+        ]);
+
+        assert_eq!(
+            existing_output_files(&preview, &output, None),
+            vec![output.join("ok.txt")]
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn results_are_sorted_and_deduplicated() {
+        let dir = temp_dir("dedup");
+        touch(&dir.join("b.txt"));
+        touch(&dir.join("a.txt"));
+        let preview = preview_with_files(&["b.txt", "a.txt", "a.txt", "a/../b.txt"]);
+
+        assert_eq!(
+            existing_output_files(&preview, &dir, Some(&[0, 1, 2, 3])),
+            vec![dir.join("a.txt"), dir.join("b.txt")]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

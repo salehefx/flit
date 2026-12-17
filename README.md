@@ -71,9 +71,15 @@ icon, tray icon, installer and browser extension icons.
 
 ### Installer (recommended)
 
-Run `dist\installer\Flit-Setup-0.1.0.exe`.
+Run `dist\installer\Flit-Setup-0.1.0.exe`. It offers both modes:
 
-- Per-user install to `%LOCALAPPDATA%\Programs\Flit` — no administrator prompt.
+- **Install for all users** — UAC prompt, installs to `C:\Program Files\Flit`, shortcuts and uninstaller are per-machine. Install/repair/update/uninstall require administrator approval.
+- **Install for me only** — no UAC prompt, installs to `%LOCALAPPDATA%\Programs\Flit`, shortcuts and uninstaller are per-user.
+
+In both modes the directory page is hidden so the install location is predictable. Flit itself always runs as
+a normal user; your database/config/logs stay under `%LOCALAPPDATA%\Flit`. The **Start with Windows** installer
+task writes the startup entry for the user running the installer (`HKCU\...\Run`).
+
 - Adds Start Menu shortcuts, an optional Desktop shortcut, and an uninstaller.
 - Offers **Start Flit when Windows starts (minimized to the tray)** as an installer task (checked
   by default; can be changed later in Flit Settings or Windows Task Manager → Startup apps).

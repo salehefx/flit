@@ -9,11 +9,18 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-DefaultDirName={localappdata}\Programs\Flit
+DefaultDirName={autopf}\Flit
+UsePreviousAppDir=no
+DisableDirPage=yes
 DefaultGroupName=Flit
 DisableProgramGroupPage=yes
 AllowNoIcons=yes
-PrivilegesRequired=lowest
+; Offer both install modes: all users (Program Files, UAC) or only me (Local AppData, no UAC).
+PrivilegesRequired=admin
+PrivilegesRequiredOverridesAllowed=dialog
+; The native host manifest, startup entry and user data are intentionally per-user even in an
+; all-users install; each Windows user can repair/register the browser host from Flit Settings.
+UsedUserAreasWarning=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\dist\installer
@@ -52,7 +59,7 @@ Source: "..\dist\Flit\extension\*"; DestDir: "{app}\extension"; Flags: ignorever
 Name: "{group}\Flit"; Filename: "{app}\flit.exe"
 Name: "{group}\Flit browser extension folder"; Filename: "{app}\extension"
 Name: "{group}\Uninstall Flit"; Filename: "{uninstallexe}"
-Name: "{userdesktop}\Flit"; Filename: "{app}\flit.exe"; Tasks: desktopicon
+Name: "{autodesktop}\Flit"; Filename: "{app}\flit.exe"; Tasks: desktopicon
 
 [Registry]
 ; Optional startup task. The in-app Settings toggle writes the same per-user value.

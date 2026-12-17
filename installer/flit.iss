@@ -1,3 +1,7 @@
+#if VER < EncodeVer(6,3,0)
+  #error "Inno Setup 6.3 or newer is required (runasoriginaluser support)."
+#endif
+
 #define MyAppName "Flit"
 #define MyAppVersion "0.1.0"
 #define MyAppPublisher "Flit"
@@ -10,7 +14,7 @@ AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf}\Flit
-UsePreviousAppDir=no
+UsePreviousAppDir=yes
 DisableDirPage=no
 DefaultGroupName=Flit
 DisableProgramGroupPage=yes
@@ -73,8 +77,8 @@ Root: HKCU; Subkey: "Software\Chromium\NativeMessagingHosts\com.flit.host"; Valu
 Root: HKCU; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\com.flit.host"; ValueType: none; Flags: uninsdeletekey
 
 [Run]
-Filename: "{app}\flit.exe"; Parameters: "--init-defaults --download-dir ""{code:GetDownloadDir}"""; Flags: runhidden waituntilterminated; StatusMsg: "Creating your download folders..."
-Filename: "{app}\flit.exe"; Parameters: "--register-browser-host"; Flags: runhidden waituntilterminated; StatusMsg: "Registering browser extension helper..."
+Filename: "{app}\flit.exe"; Parameters: "--init-defaults --download-dir ""{code:GetDownloadDir}"""; Flags: runhidden waituntilterminated runasoriginaluser; Check: ShouldInitDefaults; StatusMsg: "Creating your download folders..."
+Filename: "{app}\flit.exe"; Parameters: "--register-browser-host"; Flags: runhidden waituntilterminated runasoriginaluser; StatusMsg: "Registering browser extension helper..."
 Filename: "{app}\flit.exe"; Description: "{cm:LaunchProgram,Flit}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
@@ -85,6 +89,11 @@ Type: filesandordirs; Name: "{localappdata}\Flit\native-host"
 [Code]
 var
   DownloadDirPage: TInputDirWizardPage;
+
+function ShouldInitDefaults(): Boolean;
+begin
+  Result := (not IsAdminInstallMode) or (ExpandConstant('{param:DOWNLOADDIR|}') <> '');
+end;
 
 function GetDefaultDownloadDir(): String;
 var
@@ -104,14 +113,17 @@ end;
 
 procedure InitializeWizard();
 begin
-  DownloadDirPage := CreateInputDirPage(wpSelectDir,
-    'Choose download folder',
-    'Where should Flit save downloaded files?',
-    'Setup creates category folders for normal downloads (Video, Music, Compressed, Images, Documents, Programs, Other) and a Torrents folder inside this folder. You can change this later in Flit Settings.',
-    False,
-    'New Folder');
-  DownloadDirPage.Add('Download folder:');
-  DownloadDirPage.Values[0] := GetDefaultDownloadDir();
+  if ShouldInitDefaults() then
+  begin
+    DownloadDirPage := CreateInputDirPage(wpSelectDir,
+      'Choose download folder',
+      'Where should Flit save downloaded files?',
+      'Setup creates category folders for normal downloads (Video, Music, Compressed, Images, Documents, Programs, Other) and a Torrents folder inside this folder. You can change this later in Flit Settings.',
+      False,
+      'New Folder');
+    DownloadDirPage.Add('Download folder:');
+    DownloadDirPage.Values[0] := GetDefaultDownloadDir();
+  end;
 end;
 
 function GetDownloadDir(Param: String): String;
@@ -122,9 +134,16 @@ begin
     Result := GetDefaultDownloadDir();
 end;
 
+function IsWithinDir(const Dir, Base: String): Boolean;
+begin
+  Result := (Dir = Base) or
+    ((Length(Dir) > Length(Base)) and (Copy(Dir, 1, Length(Base) + 1) = Base + '\'));
+end;
+
 function NextButtonClick(CurPageID: Integer): Boolean;
 var
-  Dir, Pf, Pf86: String;
+  Dir, Pf, Pf86, WinDir, Target, Probe, Stamp: String;
+  Existed: Boolean;
 begin
   Result := True;
   if CurPageID = wpSelectDir then
@@ -132,10 +151,12 @@ begin
     if not IsAdminInstallMode then
     begin
       Dir := Uppercase(WizardDirValue);
+      while (Length(Dir) > 0) and (Copy(Dir, Length(Dir), 1) = '\') do
+        Delete(Dir, Length(Dir), 1);
       Pf := Uppercase(ExpandConstant('{commonpf}'));
       Pf86 := Uppercase(ExpandConstant('{commonpf32}'));
-      if ((Length(Dir) >= Length(Pf)) and (Copy(Dir, 1, Length(Pf)) = Pf)) or
-         ((Length(Dir) >= Length(Pf86)) and (Copy(Dir, 1, Length(Pf86)) = Pf86)) then
+      WinDir := Uppercase(ExpandConstant('{win}'));
+      if IsWithinDir(Dir, Pf) or IsWithinDir(Dir, Pf86) or IsWithinDir(Dir, WinDir) then
       begin
         MsgBox('That folder needs administrator rights.' + #13#10#13#10 +
                'Choose a folder under your user profile, or go back and choose "Install for all users".',
@@ -146,15 +167,33 @@ begin
   end
   else if (DownloadDirPage <> nil) and (CurPageID = DownloadDirPage.ID) then
   begin
-    if Trim(DownloadDirPage.Values[0]) = '' then
+    Target := Trim(DownloadDirPage.Values[0]);
+    if Target = '' then
     begin
       MsgBox('Choose a download folder.', mbError, MB_OK);
       Result := False;
-    end
-    else if not ForceDirectories(DownloadDirPage.Values[0]) then
-    begin
-      MsgBox('Setup could not create that download folder. Choose another folder.', mbError, MB_OK);
-      Result := False;
+      Exit;
     end;
+    if not (((Length(Target) >= 3) and (Target[2] = ':') and (Target[3] = '\')) or
+            (Copy(Target, 1, 2) = '\\')) then
+    begin
+      MsgBox('Enter a full folder path, for example C:\Users\You\Downloads\Flit.', mbError, MB_OK);
+      Result := False;
+      Exit;
+    end;
+    // Probe writability with a temporary subfolder and clean up; real creation is left to
+    // --init-defaults / first launch so cancelling Setup leaves no folders behind.
+    Existed := DirExists(Target);
+    Stamp := GetDateTimeString('yyyymmddhhnnss', #0, #0);
+    Probe := AddBackslash(Target) + '.flit-setup-probe-' + Stamp;
+    if not ForceDirectories(Probe) then
+    begin
+      MsgBox('Setup could not write to that download folder. Choose another folder.', mbError, MB_OK);
+      Result := False;
+      Exit;
+    end;
+    RemoveDir(Probe);
+    if not Existed then
+      RemoveDir(Target);
   end;
 end;

@@ -77,14 +77,30 @@ Run `dist\installer\Flit-Setup-0.1.0.exe`. It offers both modes:
 - **Install for me only** — no UAC prompt, installs to `%LOCALAPPDATA%\Programs\Flit`, shortcuts and uninstaller are per-user.
 
 Both modes show a **Select Destination Location** page so you can keep the default or browse to another program
-folder. Choosing “Install for me only” and pointing at a protected folder such as `Program Files` is blocked with
-a clear message instead of failing with an access-denied error.
+folder. Upgrades reuse the previously installed program folder. Choosing “Install for me only” and pointing at
+`Program Files`, `Program Files (x86)` or `C:\Windows` is blocked with a clear message instead of failing with an
+access-denied error.
 
-After the program folder, a **Choose download folder** page lets you browse to where Flit should save files
-(default `%USERPROFILE%\Downloads\Flit`). Setup creates that root plus `Torrents` and the category folders
-(`Video`, `Music`, `Compressed`, `Images`, `Documents`, `Programs`, `Other`) and writes initial settings for the
-installing user; existing Flit settings are never overwritten on reinstall/upgrade. Silent installs accept
-`/DOWNLOADDIR=<folder>`.
+**Download folder behavior:**
+
+- **Install for me only:** a **Choose download folder** page lets you browse to where Flit should save files
+  (default `%USERPROFILE%\Downloads\Flit`). Setup creates that root plus `Torrents` and the category folders
+  (`Video`, `Music`, `Compressed`, `Images`, `Documents`, `Programs`, `Other`) and writes initial settings for the
+  current user.
+- **Install for all users (interactive):** the download-folder page is skipped because elevated setup cannot know
+  reliably which standard user's profile to configure. On first launch Flit creates
+  `%USERPROFILE%\Downloads\Flit`, the category folders and `Torrents` for the logged-in user and uses its normal
+  defaults. Change it later in Settings.
+- **`/DOWNLOADDIR=<folder>`:** works in both modes, including silent all-users installs
+  (`Flit-Setup.exe /VERYSILENT /ALLUSERS /DOWNLOADDIR=D:\Downloads\Flit`). In that case the folder is created and
+  seed settings are written for the launching user.
+- Existing `config.toml` is never overwritten by reinstalling or upgrading.
+
+The setup helper steps (`--init-defaults`, `--register-browser-host`) run as the original, non-elevated user via
+`runasoriginaluser`, so with standard User Account Control the config and browser-host registry keys land in the
+logged-in user's profile even when an administrator approves the UAC prompt. Caveat: `runasoriginaluser` has no
+effect if Setup was started via “Run as administrator” or from an already-elevated process; in that case those
+helper steps run as that elevated account.
 
 Flit itself always runs as a normal user; your database/config/logs stay under `%LOCALAPPDATA%\Flit`. The
 **Start with Windows** installer task writes the startup entry for the user running the installer
@@ -179,7 +195,8 @@ downloads into category folders by file type. Default categories and folders:
 
 - Category names, folder names, extension lists and enabled state are editable; custom categories
   can be added and removed, and **Reset categories** restores the defaults. Extensions must be
-  unique across enabled categories.
+  unique across enabled categories, and enabled categories must use distinct folder names
+  (case-insensitive on Windows). “Other” is a read-only catch-all and has no extension list.
 - Unmatched files go to the enabled `Other` folder, or directly to the downloads root if `Other`
   is disabled/removed.
 - **Torrents are never sorted by type:** they always default to `<downloads root>\Torrents`.

@@ -165,6 +165,8 @@ pub struct UiDownload {
     pub record: DownloadRecord,
     pub speed_bps: u64,
     pub active: bool,
+    /// True while an asynchronous part-file move to a new folder is in progress.
+    pub moving: bool,
     pub seeding: bool,
     pub manual_paused: bool,
     pub segments: Vec<SegmentProgress>,
@@ -240,6 +242,8 @@ struct DownloadRuntime {
     retry_count: u32,
     removed: bool,
     removed_delete_file: bool,
+    /// True while a background task is moving the partial file to another folder.
+    folder_move_pending: bool,
     cleanup_dir: Option<PathBuf>,
     cleanup_filename: Option<String>,
     speed_bps: u64,
@@ -271,6 +275,11 @@ enum ServiceEvent {
     TorrentPreviewDone {
         token: u64,
         result: Result<TorrentPreview, String>,
+    },
+    FolderMoved {
+        id: Uuid,
+        new_dir: String,
+        result: Result<(), String>,
     },
 }
 
@@ -477,6 +486,7 @@ impl AppService {
                     record: rec.clone(),
                     speed_bps: rt.map(|r| r.speed_bps).unwrap_or(0),
                     active: rt.map(|r| r.active_task || r.torrent_slot).unwrap_or(false),
+                    moving: rt.map(|r| r.folder_move_pending).unwrap_or(false),
                     seeding: rt.map(|r| r.seeding_active).unwrap_or(false),
                     manual_paused: rt.map(|r| r.manual_pause).unwrap_or(false),
                     segments: rt.map(|r| r.segments.clone()).unwrap_or_default(),
@@ -815,6 +825,13 @@ impl AppService {
                     });
                     self.publish_snapshot();
                 }
+            }
+            ServiceEvent::FolderMoved {
+                id,
+                new_dir,
+                result,
+            } => {
+                self.handle_folder_moved(id, new_dir, result);
             }
         }
     }
@@ -1163,7 +1180,12 @@ impl AppService {
                         return None;
                     }
                     let rt = self.runtime.get(id)?;
-                    if rt.active_task || rt.torrent_slot || rt.manual_pause || rt.removed {
+                    if rt.active_task
+                        || rt.torrent_slot
+                        || rt.manual_pause
+                        || rt.removed
+                        || rt.folder_move_pending
+                    {
                         return None;
                     }
                     if rt.retry_at.map(|t| t > now).unwrap_or(false) {
@@ -1195,17 +1217,26 @@ impl AppService {
             if rt.active_task || rt.removed {
                 return;
             }
-            // A paused automatic-category download already has its final filename; make sure a
-            // record that never received its destination event resumes from its category folder.
-            if rec.auto_organize && rec.resume.is_some() && !rec.filename.is_empty() {
-                let resolved = resolve_download_folder(
-                    &settings_snapshot,
-                    DownloadKind::Http,
-                    &rec.filename,
-                    None,
-                )
-                .directory;
-                rec.save_dir = resolved.to_string_lossy().to_string();
+            // Defensive repair for an inconsistent persisted record: normally the Destination
+            // event clears auto_organize before any checkpoint/resume state exists. Only adopt
+            // the resolved folder when its part file actually exists there; otherwise keep the
+            // stored folder and let resume fail cleanly instead of pointing at a missing part.
+            if rec.auto_organize && rec.resume.is_some() {
+                if !rec.filename.is_empty() {
+                    let candidate = resolve_download_folder(
+                        &settings_snapshot,
+                        DownloadKind::Http,
+                        &rec.filename,
+                        None,
+                    )
+                    .directory;
+                    if candidate
+                        .join(format!("{}.flit.part", rec.filename))
+                        .exists()
+                    {
+                        rec.save_dir = candidate.to_string_lossy().to_string();
+                    }
+                }
                 rec.auto_organize = false;
             }
             let needs_resolver = rec.auto_organize && rec.resume.is_none();
@@ -1540,6 +1571,18 @@ impl AppService {
             self.set_notice("Completed files cannot be moved from Flit yet.", true);
             return;
         }
+        if self
+            .runtime
+            .get(&id)
+            .map(|rt| rt.folder_move_pending)
+            .unwrap_or(false)
+        {
+            self.set_notice(
+                "A folder move is already in progress for this download.",
+                true,
+            );
+            return;
+        }
         let active = self
             .runtime
             .get(&id)
@@ -1576,24 +1619,98 @@ impl AppService {
                     );
                     return;
                 }
-                let moved = match std::fs::rename(&old_part, &new_part) {
-                    Ok(()) => Ok(()),
-                    Err(_) if old_part.exists() => std::fs::copy(&old_part, &new_part)
-                        .and_then(|_| std::fs::remove_file(&old_part)),
-                    Err(e) => Err(e),
-                };
-                if let Err(e) = moved {
-                    self.set_notice(format!("Could not move the partial file: {e}"), true);
-                    return;
-                }
+                self.runtime.entry(id).or_default().folder_move_pending = true;
+                self.publish_snapshot();
+                let events_tx = self.events_tx.clone();
+                let new_dir_string = new_dir.to_string_lossy().to_string();
+                tokio::spawn(async move {
+                    let old_part_worker = old_part.clone();
+                    let new_part_worker = new_part.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        move_part_file_create_new(&old_part_worker, &new_part_worker)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("folder move task failed: {e}")));
+                    let _ = events_tx.send(ServiceEvent::FolderMoved {
+                        id,
+                        new_dir: new_dir_string,
+                        result,
+                    });
+                });
+                return;
             }
         }
+        // No part file to move (queued download, non-resumable record, or torrent not started).
         if let Some(rec) = self.records.get_mut(&id) {
             rec.save_dir = new_dir.to_string_lossy().to_string();
             rec.auto_organize = false;
         }
         self.persist(id);
         self.set_notice("Download folder changed.", false);
+    }
+
+    fn handle_folder_moved(&mut self, id: Uuid, new_dir: String, result: Result<(), String>) {
+        let removed = self.runtime.get(&id).map(|rt| rt.removed).unwrap_or(false);
+        if removed {
+            let delete = self
+                .runtime
+                .get(&id)
+                .map(|rt| rt.removed_delete_file)
+                .unwrap_or(false);
+            let cleanup_dir = self.runtime.get(&id).and_then(|rt| rt.cleanup_dir.clone());
+            let cleanup_filename = self
+                .runtime
+                .get(&id)
+                .and_then(|rt| rt.cleanup_filename.clone());
+            self.runtime.remove(&id);
+            // Only touch the destination folder when the move actually succeeded: on a
+            // collision/failure the new path may belong to an unrelated pre-existing file.
+            let moved = result.is_ok();
+            if delete {
+                tokio::spawn(async move {
+                    let Some(filename) = cleanup_filename else {
+                        return;
+                    };
+                    if moved {
+                        let new_dir_path = PathBuf::from(&new_dir);
+                        let _ = tokio::fs::remove_file(
+                            new_dir_path.join(format!("{filename}.flit.part")),
+                        )
+                        .await;
+                        let _ = tokio::fs::remove_file(new_dir_path.join(&filename)).await;
+                    }
+                    if let Some(old_dir) = cleanup_dir {
+                        let _ =
+                            tokio::fs::remove_file(old_dir.join(format!("{filename}.flit.part")))
+                                .await;
+                        let _ = tokio::fs::remove_file(old_dir.join(&filename)).await;
+                    }
+                });
+            }
+            self.pump_queues();
+            self.finalize_idle_queues();
+            self.publish_snapshot();
+            return;
+        }
+        if let Some(rt) = self.runtime.get_mut(&id) {
+            rt.folder_move_pending = false;
+        }
+        match result {
+            Ok(()) => {
+                if let Some(rec) = self.records.get_mut(&id) {
+                    rec.save_dir = new_dir;
+                    rec.auto_organize = false;
+                }
+                self.persist(id);
+                self.set_notice("Download folder changed.", false);
+            }
+            Err(e) => {
+                self.set_notice(format!("Could not move the partial file: {e}"), true);
+            }
+        }
+        self.pump_queues();
+        self.finalize_idle_queues();
+        self.publish_snapshot();
     }
 
     fn pause_download(&mut self, id: Uuid) {
@@ -1658,6 +1775,18 @@ impl AppService {
     }
 
     fn resume_download(&mut self, id: Uuid) {
+        if self
+            .runtime
+            .get(&id)
+            .map(|rt| rt.folder_move_pending)
+            .unwrap_or(false)
+        {
+            self.set_notice(
+                "Wait for the folder move to finish before resuming this download.",
+                true,
+            );
+            return;
+        }
         let Some(rec_snapshot) = self.records.get(&id).cloned() else {
             return;
         };
@@ -1688,11 +1817,22 @@ impl AppService {
         };
         let rt = self.runtime.get(&id);
         let active = rt.map(|r| r.active_task || r.torrent_slot).unwrap_or(false);
+        let moving = rt.map(|r| r.folder_move_pending).unwrap_or(false);
         let _ = self.store.delete_download(id);
 
         match rec.kind {
             DownloadKind::Http => {
-                if active {
+                if moving {
+                    // Keep the runtime entry until the FolderMoved event arrives so the worker's
+                    // result can honor the delete request on the new/old part file.
+                    if let Some(rt) = self.runtime.get_mut(&id) {
+                        rt.removed = true;
+                        rt.removed_delete_file = delete_file;
+                        rt.cleanup_dir = Some(PathBuf::from(&rec.save_dir));
+                        rt.cleanup_filename = Some(rec.filename.clone());
+                    }
+                    self.records.remove(&id);
+                } else if active {
                     if let Some(rt) = self.runtime.get_mut(&id) {
                         rt.removed = true;
                         rt.removed_delete_file = delete_file;
@@ -2802,6 +2942,72 @@ impl AppService {
     }
 }
 
+/// Move a partial file to a new folder without ever overwriting an existing destination.
+///
+/// Same-volume moves use `rename` after an immediate collision check. Cross-volume moves fall
+/// back to a `create_new` destination copy (so a file that appears concurrently is never
+/// clobbered), sync the new file, then remove the old one. On any failure the old part file is
+/// left untouched and a partial copy at the destination is cleaned up.
+fn move_part_file_create_new(old_part: &Path, new_part: &Path) -> Result<(), String> {
+    if new_part.exists() {
+        return Err(format!(
+            "A file named {} already exists in the new folder.",
+            new_part.display()
+        ));
+    }
+    match std::fs::rename(old_part, new_part) {
+        Ok(()) => Ok(()),
+        Err(rename_error) => {
+            if new_part.exists() {
+                return Err(format!(
+                    "A file named {} already exists in the new folder.",
+                    new_part.display()
+                ));
+            }
+            let mut source = std::fs::File::open(old_part).map_err(|e| {
+                format!(
+                    "Could not reopen the partial file for copying (move failed: {rename_error}): {e}"
+                )
+            })?;
+            let mut destination = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(new_part)
+            {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Err(format!(
+                        "A file named {} already exists in the new folder.",
+                        new_part.display()
+                    ));
+                }
+                Err(e) => {
+                    return Err(format!("Could not create the destination part file: {e}"));
+                }
+            };
+            let copy_result =
+                std::io::copy(&mut source, &mut destination).and_then(|_| destination.sync_all());
+            if let Err(e) = copy_result {
+                drop(destination);
+                drop(source);
+                let _ = std::fs::remove_file(new_part);
+                return Err(format!(
+                    "Could not copy the partial file to the new folder: {e}"
+                ));
+            }
+            drop(destination);
+            drop(source);
+            if let Err(e) = std::fs::remove_file(old_part) {
+                let _ = std::fs::remove_file(new_part);
+                return Err(format!(
+                    "Could not remove the old partial file after copying: {e}"
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Create the downloads root, `Torrents`, and enabled category folders when auto-organize is on.
 pub fn ensure_settings_folders(settings: &Settings) -> Result<(), String> {
     for dir in folders_to_create(settings) {
@@ -2926,5 +3132,49 @@ pub fn display_name(rec: &DownloadRecord) -> String {
         "Download".to_string()
     } else {
         name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_case_dir(name: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "flit-move-test-{name}-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn part_file_move_preserves_contents() {
+        let dir = temp_case_dir("ok");
+        let old_part = dir.join("old.part");
+        let new_part = dir.join("new.part");
+        std::fs::write(&old_part, b"partial-content").unwrap();
+        move_part_file_create_new(&old_part, &new_part).unwrap();
+        assert!(!old_part.exists());
+        assert_eq!(std::fs::read(&new_part).unwrap(), b"partial-content");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn part_file_move_refuses_to_overwrite_existing_destination() {
+        let dir = temp_case_dir("collision");
+        let old_part = dir.join("old.part");
+        let new_part = dir.join("new.part");
+        std::fs::write(&old_part, b"old-partial").unwrap();
+        std::fs::write(&new_part, b"existing-file").unwrap();
+        let err = move_part_file_create_new(&old_part, &new_part).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(std::fs::read(&old_part).unwrap(), b"old-partial");
+        assert_eq!(std::fs::read(&new_part).unwrap(), b"existing-file");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

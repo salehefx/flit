@@ -20,7 +20,31 @@ try {
     }
     if (-not $iscc) { throw "ISCC.exe (Inno Setup) was not found. Install Inno Setup first." }
 
-    Write-Host "Using Inno Setup compiler: $iscc"
+    # ISCC.exe carries no useful file version info, so read the installed Inno Setup version
+    # from the uninstall registry entries. The ISPP #error in flit.iss is the authoritative guard.
+    $innoVersion = $null
+    $uninstallRoots = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+    try {
+        $foundVersions = Get-ItemProperty $uninstallRoots -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -like 'Inno Setup*' -and $_.DisplayVersion } |
+            ForEach-Object {
+                $raw = [string]$_.DisplayVersion
+                $match = [regex]::Match($raw, '^\d+(\.\d+){1,2}')
+                if ($match.Success) { [version]$match.Value }
+            } | Sort-Object -Descending
+        $innoVersion = $foundVersions | Select-Object -First 1
+    } catch {
+        $innoVersion = $null
+    }
+    if ($innoVersion -and (($innoVersion.Major -lt 6) -or (($innoVersion.Major -eq 6) -and ($innoVersion.Minor -lt 3)))) {
+        throw "Inno Setup 6.3 or newer is required (found $innoVersion). The installer uses runasoriginaluser, which needs 6.3+."
+    }
+
+    Write-Host "Using Inno Setup compiler: $iscc ($innoVersion)"
     & $iscc (Join-Path $root 'installer\flit.iss')
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed" }
     $setup = Join-Path $root 'dist\installer\Flit-Setup-0.1.0.exe'

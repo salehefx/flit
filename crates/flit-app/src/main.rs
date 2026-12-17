@@ -122,10 +122,12 @@ fn main() -> eframe::Result<()> {
         match init_default_settings(download_dir, auto_sort) {
             Ok(message) => {
                 println!("{message}");
+                drop(_log_guard);
                 std::process::exit(0);
             }
             Err(e) => {
                 eprintln!("{e}");
+                drop(_log_guard);
                 std::process::exit(1);
             }
         }
@@ -136,10 +138,12 @@ fn main() -> eframe::Result<()> {
         match ipc::register_native_host(None) {
             Ok(message) => {
                 println!("{message}");
+                drop(_log_guard);
                 std::process::exit(0);
             }
             Err(e) => {
                 eprintln!("{e}");
+                drop(_log_guard);
                 std::process::exit(1);
             }
         }
@@ -164,6 +168,7 @@ fn main() -> eframe::Result<()> {
         Ok(runtime) => runtime,
         Err(e) => {
             eprintln!("Flit could not start its background runtime: {e}");
+            drop(_log_guard);
             std::process::exit(1);
         }
     };

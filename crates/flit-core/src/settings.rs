@@ -80,21 +80,32 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(path: &std::path::Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
-                // Settings saved by builds before category sorting existed keep their old folder
-                // and start with sorting off until the user enables it. Fresh configs default on.
-                let had_auto_organize = text
-                    .lines()
-                    .any(|line| line.trim_start().starts_with("auto_organize"));
-                let mut settings: Settings = toml::from_str(&text).unwrap_or_default();
-                if !had_auto_organize {
-                    settings.auto_organize = false;
-                }
-                settings
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        // Parse once into a table: a real parse error is a corrupt file, and a missing
+        // `auto_organize` key identifies a legacy config (which starts with sorting off and
+        // keeps its old download folder). Any invalid file is backed up before using defaults so
+        // the user's settings are never silently destroyed.
+        let table: toml::Table = match toml::from_str(&text) {
+            Ok(table) => table,
+            Err(e) => {
+                backup_corrupt_config(path, &format!("could not parse TOML: {e}"));
+                return Self::default();
             }
-            Err(_) => Self::default(),
+        };
+        let legacy = !table.contains_key("auto_organize");
+        let mut settings: Settings = match table.try_into() {
+            Ok(settings) => settings,
+            Err(e) => {
+                backup_corrupt_config(path, &format!("invalid settings value or shape: {e}"));
+                return Self::default();
+            }
+        };
+        if legacy {
+            settings.auto_organize = false;
         }
+        settings
     }
 
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
@@ -110,5 +121,82 @@ impl Settings {
 
     pub fn save_dir_path(&self) -> PathBuf {
         PathBuf::from(&self.default_save_dir)
+    }
+}
+
+fn backup_corrupt_config(path: &std::path::Path, reason: &str) {
+    let backup = path.with_extension("toml.bak");
+    tracing::warn!(
+        "Flit settings at {} are invalid ({reason}); backing up to {} and using defaults",
+        path.display(),
+        backup.display()
+    );
+    if std::fs::rename(path, &backup).is_err() && std::fs::copy(path, &backup).is_ok() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_config_without_auto_organize_disables_sorting_and_keeps_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "default_save_dir = 'D:\\LegacyDownloads'\ndefault_connections = 4\n",
+        )
+        .unwrap();
+        let settings = Settings::load(&path);
+        assert!(!settings.auto_organize);
+        assert_eq!(settings.default_save_dir, "D:\\LegacyDownloads");
+        assert_eq!(settings.default_connections, 4);
+        assert_eq!(settings.categories.len(), 7);
+        assert!(!path.with_extension("toml.bak").exists());
+    }
+
+    #[test]
+    fn current_config_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = Settings::default();
+        original.save(&path).unwrap();
+        let loaded = Settings::load(&path);
+        assert!(loaded.auto_organize);
+        assert_eq!(loaded.default_save_dir, original.default_save_dir);
+        assert_eq!(loaded.categories, original.categories);
+        assert_eq!(loaded.default_connections, original.default_connections);
+    }
+
+    #[test]
+    fn corrupt_toml_is_backed_up_and_defaults_are_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let broken = "default_save_dir = [not valid toml";
+        std::fs::write(&path, broken).unwrap();
+        let settings = Settings::load(&path);
+        assert!(settings.auto_organize);
+        assert_eq!(settings.categories, default_categories());
+        assert!(!path.exists());
+        let backup = path.with_extension("toml.bak");
+        assert!(backup.exists());
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), broken);
+    }
+
+    #[test]
+    fn wrong_types_are_backed_up_and_defaults_are_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let broken = "auto_organize = 'yes'\ndefault_connections = 'many'\n";
+        std::fs::write(&path, broken).unwrap();
+        let settings = Settings::load(&path);
+        assert!(settings.auto_organize);
+        assert_eq!(settings.default_connections, 8);
+        assert!(!path.exists());
+        let backup = path.with_extension("toml.bak");
+        assert!(backup.exists());
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), broken);
     }
 }

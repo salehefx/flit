@@ -81,9 +81,15 @@ enum DestinationMode {
 }
 
 impl DestinationMode {
-    fn label(self) -> &'static str {
+    fn label(self, auto_organize: bool) -> &'static str {
         match self {
-            Self::Auto => "Automatic by category",
+            Self::Auto => {
+                if auto_organize {
+                    "Automatic by category"
+                } else {
+                    "Automatic (default folder)"
+                }
+            }
             Self::Specific => "Specific folder",
         }
     }
@@ -1454,18 +1460,22 @@ impl FlitApp {
                             ui.label("Save to");
                             ui.vertical(|ui| {
                                 egui::ComboBox::from_id_salt("add_url_dest_mode")
-                                    .selected_text(state.dest_mode.label())
+                                    .selected_text(
+                                        state.dest_mode.label(snap.settings.auto_organize),
+                                    )
                                     .width(210.0)
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(
                                             &mut state.dest_mode,
                                             DestinationMode::Auto,
-                                            DestinationMode::Auto.label(),
+                                            DestinationMode::Auto
+                                                .label(snap.settings.auto_organize),
                                         );
                                         ui.selectable_value(
                                             &mut state.dest_mode,
                                             DestinationMode::Specific,
-                                            DestinationMode::Specific.label(),
+                                            DestinationMode::Specific
+                                                .label(snap.settings.auto_organize),
                                         );
                                     });
                                 if state.dest_mode == DestinationMode::Specific {
@@ -1533,6 +1543,11 @@ impl FlitApp {
                         ui.label(RichText::new(err).color(RED).size(12.0));
                     }
                     ui.add_space(10.0);
+                    // Mirror Add Links: in Specific folder mode the chosen folder is carried as the
+                    // per-item override so magnets also honor it (torrent records only honor the
+                    // per-item dest_dir, not the command-level folder).
+                    let organize = state.dest_mode == DestinationMode::Auto;
+                    let specific = state.dest_dir.trim().to_string();
                     ui.horizontal(|ui| {
                         let can_add = !state.url.trim().is_empty();
                         if ui
@@ -1557,7 +1572,11 @@ impl FlitApp {
                                             Some(filename)
                                         },
                                         headers: Vec::new(),
-                                        dest_dir: None,
+                                        dest_dir: if organize {
+                                            None
+                                        } else {
+                                            Some(specific.clone())
+                                        },
                                     },
                                     true,
                                 ));
@@ -1586,7 +1605,11 @@ impl FlitApp {
                                             Some(filename)
                                         },
                                         headers: Vec::new(),
-                                        dest_dir: None,
+                                        dest_dir: if organize {
+                                            None
+                                        } else {
+                                            Some(specific.clone())
+                                        },
                                     },
                                     false,
                                 ));
@@ -1961,18 +1984,29 @@ impl FlitApp {
                                 .categories
                                 .iter()
                                 .find(|c| c.id == state.selected_category_choice)
-                                .map(|c| c.name.clone())
+                                .map(|c| {
+                                    if c.enabled {
+                                        c.name.clone()
+                                    } else {
+                                        format!("{} (off)", c.name)
+                                    }
+                                })
                                 .unwrap_or_else(|| "Category…".to_string())
                         };
                         egui::ComboBox::from_id_salt("links_category_pick")
                             .selected_text(choice_label)
-                            .width(112.0)
+                            .width(140.0)
                             .show_ui(ui, |ui| {
                                 for cat in &snap.settings.categories {
+                                    let option_label = if cat.enabled {
+                                        cat.name.clone()
+                                    } else {
+                                        format!("{} (off)", cat.name)
+                                    };
                                     ui.selectable_value(
                                         &mut state.selected_category_choice,
                                         cat.id.clone(),
-                                        cat.name.as_str(),
+                                        option_label,
                                     );
                                 }
                             });
@@ -2021,18 +2055,18 @@ impl FlitApp {
                     ui.horizontal(|ui| {
                         ui.label("Save to");
                         egui::ComboBox::from_id_salt("links_dest_mode")
-                            .selected_text(state.dest_mode.label())
+                            .selected_text(state.dest_mode.label(snap.settings.auto_organize))
                             .width(172.0)
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(
                                     &mut state.dest_mode,
                                     DestinationMode::Auto,
-                                    DestinationMode::Auto.label(),
+                                    DestinationMode::Auto.label(snap.settings.auto_organize),
                                 );
                                 ui.selectable_value(
                                     &mut state.dest_mode,
                                     DestinationMode::Specific,
-                                    DestinationMode::Specific.label(),
+                                    DestinationMode::Specific.label(snap.settings.auto_organize),
                                 );
                             });
                         if state.dest_mode == DestinationMode::Specific {
@@ -2047,12 +2081,18 @@ impl FlitApp {
                             }
                         } else {
                             let root = snap.settings.default_save_dir.trim();
+                            let torrent_dir = torrent_default_dir(&snap.settings);
+                            let caption = if snap.settings.auto_organize {
+                                format!(
+                                    "Category folders under {root} · Torrents under {torrent_dir}"
+                                )
+                            } else {
+                                format!("Files to {root} · Torrents under {torrent_dir}")
+                            };
                             ui.label(
-                                RichText::new(format!(
-                                    "Categories + Torrents under {root}"
-                                ))
-                                .size(11.5)
-                                .color(ui.visuals().weak_text_color()),
+                                RichText::new(caption)
+                                    .size(11.5)
+                                    .color(ui.visuals().weak_text_color()),
                             );
                         }
                         ui.label("Queue");
@@ -2665,10 +2705,16 @@ impl FlitApp {
                             | DownloadStatus::Paused
                             | DownloadStatus::Failed
                     ) && !d.active
+                        && !d.moving
                         && !(d.record.kind == DownloadKind::Torrent
                             && d.record.torrent_info_hash.is_some());
+                    let change_label = if d.moving {
+                        "Moving…"
+                    } else {
+                        "Change folder…"
+                    };
                     if ui
-                        .add_enabled(can_change, egui::Button::new("Change folder…"))
+                        .add_enabled(can_change, egui::Button::new(change_label))
                         .on_disabled_hover_text(
                             "Pause the download before changing its folder. Completed files and torrents that already started can't be moved here yet.",
                         )
@@ -2681,6 +2727,13 @@ impl FlitApp {
                                 folder,
                             });
                         }
+                    }
+                    if d.moving {
+                        ui.label(
+                            RichText::new("Moving partial file to the new folder…")
+                                .size(11.5)
+                                .color(AMBER),
+                        );
                     }
                     ui.separator();
                     ui.label("Speed limit (KB/s)");
@@ -3180,17 +3233,23 @@ impl FlitApp {
                                                     egui::TextEdit::singleline(&mut cat.folder)
                                                         .desired_width(104.0),
                                                 );
-                                                ui.add(
-                                                    egui::TextEdit::singleline(
-                                                        &mut ext_texts[i],
-                                                    )
-                                                    .hint_text(if cat.id == "other" {
-                                                        "unmatched files"
-                                                    } else {
-                                                        "mkv, mp4, ..."
-                                                    })
-                                                    .desired_width(210.0),
-                                                );
+                                                if cat.id == "other" {
+                                                    ui.label(
+                                                        RichText::new(
+                                                            "catch-all for unmatched files",
+                                                        )
+                                                        .size(11.5)
+                                                        .color(ui.visuals().weak_text_color()),
+                                                    );
+                                                } else {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut ext_texts[i],
+                                                        )
+                                                        .hint_text("mkv, mp4, ...")
+                                                        .desired_width(210.0),
+                                                    );
+                                                }
                                                 if cat.builtin {
                                                     ui.label(
                                                         RichText::new("built-in")
@@ -4112,6 +4171,7 @@ fn validate_settings_form(state: &mut SettingsState) -> Result<(), String> {
     state.form.default_save_dir = root;
     let mut categories = Vec::with_capacity(state.form.categories.len());
     let mut seen: HashMap<String, String> = HashMap::new();
+    let mut seen_folders: HashMap<String, String> = HashMap::new();
     for (index, raw) in state.form.categories.iter().enumerate() {
         let mut category = raw.clone();
         category.id = category.id.trim().to_string();
@@ -4128,6 +4188,22 @@ fn validate_settings_form(state: &mut SettingsState) -> Result<(), String> {
                 category.name
             )
         })?;
+        // Windows paths are case-insensitive, so “Video” and “video” would quietly merge.
+        if category.enabled {
+            let key = category.folder.to_lowercase();
+            if let Some(previous) = seen_folders.insert(key, category.name.clone()) {
+                return Err(format!(
+                    "Folder “{}” is used by both “{previous}” and “{}”. Give each enabled category its own folder.",
+                    category.folder, category.name
+                ));
+            }
+        }
+        if category.id == "other" {
+            // “Other” is the catch-all for unmatched files; extensions typed there would be dead.
+            category.extensions = Vec::new();
+            categories.push(category);
+            continue;
+        }
         let raw_ext = state.ext_texts.get(index).cloned().unwrap_or_default();
         for token in raw_ext
             .split([',', ';', ' '])
@@ -4142,7 +4218,7 @@ fn validate_settings_form(state: &mut SettingsState) -> Result<(), String> {
             }
         }
         category.extensions = parse_extension_list(&raw_ext);
-        if category.enabled && category.id != "other" {
+        if category.enabled {
             for ext in &category.extensions {
                 if let Some(previous) = seen.insert(ext.clone(), category.name.clone()) {
                     return Err(format!(
@@ -4259,4 +4335,64 @@ fn schedule_draft_from_state(
         retries,
         after_finish: state.after_finish,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings_state() -> SettingsState {
+        let mut state = SettingsState::new();
+        state.form = Settings::default();
+        state.ext_texts = state
+            .form
+            .categories
+            .iter()
+            .map(|c| c.extensions.join(", "))
+            .collect();
+        state
+    }
+
+    #[test]
+    fn duplicate_enabled_folder_names_are_rejected_case_insensitively() {
+        let mut state = settings_state();
+        let video_enabled = state
+            .form
+            .categories
+            .iter()
+            .find(|c| c.id == "video")
+            .map(|c| c.enabled)
+            .unwrap();
+        assert!(video_enabled);
+        let other = state
+            .form
+            .categories
+            .iter_mut()
+            .find(|c| c.id == "other")
+            .unwrap();
+        assert!(other.enabled);
+        other.folder = "video".to_string();
+        let err = validate_settings_form(&mut state).unwrap_err();
+        assert!(err.contains("Video") && err.contains("Other"), "{err}");
+    }
+
+    #[test]
+    fn other_extensions_are_stripped() {
+        let mut state = settings_state();
+        let index = state
+            .form
+            .categories
+            .iter()
+            .position(|c| c.id == "other")
+            .unwrap();
+        state.ext_texts[index] = "mp4, bin".to_string();
+        validate_settings_form(&mut state).unwrap();
+        let other = state
+            .form
+            .categories
+            .iter()
+            .find(|c| c.id == "other")
+            .unwrap();
+        assert!(other.extensions.is_empty());
+    }
 }

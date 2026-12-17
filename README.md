@@ -69,9 +69,14 @@ icon, tray icon, installer and browser extension icons.
 
 ## Installation
 
+### Download
+
+Download the latest **Flit-Setup-0.1.0.exe** installer or portable zip from the
+[GitHub Releases page](https://github.com/salehefx/flit/releases/latest).
+
 ### Installer (recommended)
 
-Run `dist\installer\Flit-Setup-0.1.0.exe`. It offers both modes:
+Run `Flit-Setup-0.1.0.exe` (built locally at `dist\installer\Flit-Setup-0.1.0.exe`). It offers both modes:
 
 - **Install for all users** — UAC prompt, installs to `C:\Program Files\Flit`, shortcuts and uninstaller are per-machine. Install/repair/update/uninstall require administrator approval.
 - **Install for me only** — no UAC prompt, installs to `%LOCALAPPDATA%\Programs\Flit`, shortcuts and uninstaller are per-user.
@@ -125,9 +130,10 @@ startup entry for the user running the installer (`HKCU\...\Run`).
 
 ### Portable folder
 
-`dist\Flit\flit.exe` can be run directly without installing. `flit.exe` and `flit-host.exe` must
-stay together, and the portable folder still keeps its database/config/logs in
-`%LOCALAPPDATA%\Flit`.
+Extract `Flit-0.1.0-portable.zip` (or run the locally built `dist\Flit\flit.exe`) directly without
+installing. `flit.exe` and `flit-host.exe` must stay together, and the portable folder still keeps
+its database/config/logs in `%LOCALAPPDATA%\Flit`. For browser integration from a portable copy,
+run `flit.exe --register-browser-host` once.
 
 ## Using Flit
 

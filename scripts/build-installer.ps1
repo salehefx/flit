@@ -4,6 +4,26 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try {
+    $cargoToml = Join-Path $root 'Cargo.toml'
+    $inWorkspacePackage = $false
+    $appVersion = $null
+    foreach ($line in Get-Content $cargoToml) {
+        if ($line -match '^\s*\[(.+)\]\s*$') {
+            $inWorkspacePackage = ($Matches[1].Trim() -eq 'workspace.package')
+            continue
+        }
+        if ($inWorkspacePackage -and $line -match '^\s*version\s*=\s*"([^"]+)"\s*$') {
+            $appVersion = $Matches[1]
+            break
+        }
+    }
+    if (-not $appVersion) {
+        throw "Could not read [workspace.package] version from $cargoToml"
+    }
+    if ($appVersion -notmatch '^\d+\.\d+\.\d+$') {
+        throw "Workspace version '$appVersion' must be three numeric components (major.minor.patch) to build the installer."
+    }
+
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'package.ps1')
     if ($LASTEXITCODE -ne 0) { throw "portable packaging failed" }
 
@@ -45,9 +65,10 @@ try {
     }
 
     Write-Host "Using Inno Setup compiler: $iscc ($innoVersion)"
-    & $iscc (Join-Path $root 'installer\flit.iss')
+    Write-Host "Building installer for Flit $appVersion"
+    & $iscc "/DMyAppVersion=$appVersion" (Join-Path $root 'installer\flit.iss')
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed" }
-    $setup = Join-Path $root 'dist\installer\Flit-Setup-0.1.0.exe'
+    $setup = Join-Path $root "dist\installer\Flit-Setup-$appVersion.exe"
     if (-not (Test-Path $setup)) { throw "Installer was not produced: $setup" }
     Write-Host "Installer ready: $setup"
 } finally {

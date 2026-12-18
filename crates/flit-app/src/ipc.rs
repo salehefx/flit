@@ -106,6 +106,7 @@ pub async fn run_ipc_server(token: String, commands: mpsc::UnboundedSender<Comma
 
     let mut server = match ServerOptions::new()
         .first_pipe_instance(false)
+        .reject_remote_clients(true)
         .create(paths::IPC_PIPE_NAME)
     {
         Ok(server) => server,
@@ -121,6 +122,7 @@ pub async fn run_ipc_server(token: String, commands: mpsc::UnboundedSender<Comma
             tokio::time::sleep(Duration::from_millis(100)).await;
             match ServerOptions::new()
                 .first_pipe_instance(false)
+                .reject_remote_clients(true)
                 .create(paths::IPC_PIPE_NAME)
             {
                 Ok(next) => server = next,
@@ -134,6 +136,7 @@ pub async fn run_ipc_server(token: String, commands: mpsc::UnboundedSender<Comma
         // Keep a listening instance available while this connection is serviced.
         let next = match ServerOptions::new()
             .first_pipe_instance(false)
+            .reject_remote_clients(true)
             .create(paths::IPC_PIPE_NAME)
         {
             Ok(next) => next,
@@ -142,6 +145,7 @@ pub async fn run_ipc_server(token: String, commands: mpsc::UnboundedSender<Comma
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 match ServerOptions::new()
                     .first_pipe_instance(false)
+                    .reject_remote_clients(true)
                     .create(paths::IPC_PIPE_NAME)
                 {
                     Ok(next) => next,
@@ -173,15 +177,19 @@ async fn handle_ipc_connection<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    const MAX_IPC_LINE_BYTES: usize = 1024 * 1024;
 
     let (read_half, mut write_half) = tokio::io::split(stream);
-    let mut reader = BufReader::new(read_half);
+    let mut reader = BufReader::new(read_half).take(MAX_IPC_LINE_BYTES as u64 + 1);
     let mut line = String::new();
     let read_result =
         tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line)).await;
     let response = match read_result {
-        Ok(Ok(n)) if n > 0 => process_ipc_line(&line, &token, &commands).await,
+        Ok(Ok(n)) if n > 0 && line.len() <= MAX_IPC_LINE_BYTES => {
+            process_ipc_line(&line, &token, &commands).await
+        }
         _ => IpcResponse::rejected("bad_request"),
     };
     let mut out = match serde_json::to_string(&response) {

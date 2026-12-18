@@ -27,7 +27,7 @@ use flit_torrent::{
     TorrentSnapshot,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -214,6 +214,7 @@ impl UiSnapshot {
 pub struct UiHandle {
     state: Arc<Mutex<Arc<UiSnapshot>>>,
     commands: mpsc::UnboundedSender<Command>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl UiHandle {
@@ -223,6 +224,22 @@ impl UiHandle {
 
     pub fn send(&self, command: Command) {
         let _ = self.commands.send(command);
+    }
+
+    /// Ask the service to shut down and wait, up to `timeout`, for it to finish cancelling
+    /// active downloads, draining their final checkpoints and stopping the torrent session.
+    /// Returns `true` when the service reported completion before the timeout.
+    pub async fn shutdown_and_wait(&self, timeout: Duration) -> bool {
+        self.send(Command::Shutdown);
+        let mut rx = self.shutdown_tx.subscribe();
+        let wait = async {
+            while !*rx.borrow_and_update() {
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::time::timeout(timeout, wait).await.is_ok()
     }
 }
 
@@ -285,9 +302,11 @@ pub fn spawn_service(
 
     let state = Arc::new(Mutex::new(Arc::new(UiSnapshot::blank(initial_settings))));
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (shutdown_tx, _shutdown_rx) = watch::channel(false);
     let handle = UiHandle {
         state: state.clone(),
         commands: cmd_tx.clone(),
+        shutdown_tx: shutdown_tx.clone(),
     };
     runtime.spawn(async move {
         let service = AppService::new(
@@ -299,6 +318,7 @@ pub fn spawn_service(
             schedules,
             loaded_records,
             settings_warning,
+            shutdown_tx,
         )
         .await;
         service.run(initial_targets).await;
@@ -319,10 +339,33 @@ fn reconcile_pending_moves(
         let new_part = Path::new(&pending.new_dir).join(format!("{}.flit.part", pending.filename));
         let old_part = Path::new(&pending.old_dir).join(format!("{}.flit.part", pending.filename));
         let mut changed = false;
-        if rec.save_dir == pending.old_dir && new_part.exists() && !old_part.exists() {
-            rec.save_dir = pending.new_dir.clone();
-            rec.auto_organize = false;
-            changed = true;
+        if rec.save_dir == pending.old_dir {
+            let new_exists = new_part.exists();
+            let old_exists = old_part.exists();
+            if new_exists && !old_exists {
+                // The move completed but the process exited before the record was updated.
+                rec.save_dir = pending.new_dir.clone();
+                rec.auto_organize = false;
+                changed = true;
+            } else if new_exists && old_exists {
+                // A cross-volume copy was interrupted before removing the source. The old part
+                // is still canonical (the record points at old_dir), so clean up the incomplete
+                // destination copy to avoid false collisions on a later move.
+                match std::fs::remove_file(&new_part) {
+                    Ok(()) => tracing::warn!(
+                        "removed orphaned partial file {} after interrupted folder move",
+                        new_part.display()
+                    ),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        tracing::warn!(
+                            "could not remove orphaned partial file {}: {e}",
+                            new_part.display()
+                        );
+                        continue;
+                    }
+                }
+            }
         }
         if changed {
             match store.update_download(rec) {
@@ -422,6 +465,8 @@ struct AppService {
     focus_request_id: u64,
     torrent_preview: Option<TorrentPreviewUi>,
     shutting_down: bool,
+    torrent_stop: Option<tokio::task::JoinHandle<()>>,
+    shutdown_tx: watch::Sender<bool>,
     recent_ipc_requests: VecDeque<String>,
 }
 
@@ -436,6 +481,7 @@ impl AppService {
         schedules: Vec<ScheduleRecord>,
         loaded_records: Vec<DownloadRecord>,
         settings_warning: Option<String>,
+        shutdown_tx: watch::Sender<bool>,
     ) -> Self {
         let settings = Settings::load(&paths::config_path());
         let startup_notice: Option<String> = settings_warning;
@@ -492,6 +538,8 @@ impl AppService {
             focus_request_id: 0,
             torrent_preview: None,
             shutting_down: false,
+            torrent_stop: None,
+            shutdown_tx,
             recent_ipc_requests: VecDeque::new(),
         };
 
@@ -551,6 +599,10 @@ impl AppService {
                 biased;
                 cmd = self.cmd_rx.recv() => {
                     match cmd {
+                        Some(Command::Shutdown) => self.begin_shutdown(),
+                        // Ignore new work once shutdown has begun; keep draining service events so
+                        // active downloads can persist their final checkpoints.
+                        Some(_) if self.shutting_down => {}
                         Some(command) => self.handle_command(command),
                         None => break,
                     }
@@ -562,10 +614,16 @@ impl AppService {
                     }
                 }
                 _ = ticker.tick() => {
-                    self.on_tick();
+                    if !self.shutting_down {
+                        self.on_tick();
+                    }
                 }
             }
+            if self.shutting_down && self.shutdown_drained() {
+                break;
+            }
         }
+        self.finish_shutdown().await;
     }
 
     // ---------------------------------------------------------------------
@@ -1029,6 +1087,9 @@ impl AppService {
     }
 
     fn begin_shutdown(&mut self) {
+        if self.shutting_down {
+            return;
+        }
         self.shutting_down = true;
         let tokens: Vec<CancellationToken> = self
             .runtime
@@ -1038,8 +1099,38 @@ impl AppService {
         for token in tokens {
             token.cancel();
         }
-        // Give in-flight engine tasks a brief moment to flush their final checkpoints.
-        std::thread::sleep(Duration::from_millis(60));
+        // Stop the torrent session concurrently; in-flight add tasks are aborted by it.
+        if let Some(manager) = self.torrent.clone() {
+            self.torrent_stop = Some(tokio::spawn(async move {
+                manager.stop().await;
+            }));
+        }
+    }
+
+    /// True once no HTTP task or folder move is still active. Torrent work is settled by
+    /// `TorrentManager::stop()` in `finish_shutdown`.
+    fn shutdown_drained(&self) -> bool {
+        self.runtime.iter().all(|(id, rt)| {
+            if rt.folder_move_pending {
+                return false;
+            }
+            if !rt.active_task {
+                return true;
+            }
+            matches!(self.records.get(id), Some(rec) if rec.kind != DownloadKind::Http)
+        })
+    }
+
+    async fn finish_shutdown(&mut self) {
+        if let Some(stop) = self.torrent_stop.take() {
+            let _ = stop.await;
+        } else if let Some(manager) = self.torrent.take() {
+            manager.stop().await;
+        }
+        if let Some(manager) = self.torrent.take() {
+            drop(manager);
+        }
+        let _ = self.shutdown_tx.send(true);
     }
 
     // ---------------------------------------------------------------------
@@ -1323,6 +1414,9 @@ impl AppService {
     }
 
     fn pump_queues(&mut self) {
+        if self.shutting_down {
+            return;
+        }
         let queues = self.queues.clone();
         let now = Instant::now();
         for queue in queues {
@@ -2226,7 +2320,16 @@ impl AppService {
         let rt = self.runtime.get(&id);
         let active = rt.map(|r| r.active_task || r.torrent_slot).unwrap_or(false);
         let moving = rt.map(|r| r.folder_move_pending).unwrap_or(false);
-        let _ = self.store.delete_download(id);
+        if let Err(e) = self.store.delete_download(id) {
+            self.set_notice(
+                format!(
+                    "Could not remove {} from Flit: {e}. Nothing was deleted.",
+                    display_name(&rec)
+                ),
+                true,
+            );
+            return;
+        }
 
         match rec.kind {
             DownloadKind::Http => {
@@ -3704,5 +3807,128 @@ mod tests {
         assert_eq!(std::fs::read(&old_part).unwrap(), b"old-partial");
         assert_eq!(std::fs::read(&new_part).unwrap(), b"existing-file");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn sample_http_record(
+        queue_id: i64,
+        id: Uuid,
+        save_dir: &str,
+        filename: &str,
+    ) -> DownloadRecord {
+        DownloadRecord {
+            id,
+            kind: DownloadKind::Http,
+            url: "http://example.test/file.bin".into(),
+            filename: filename.into(),
+            save_dir: save_dir.into(),
+            final_path: None,
+            queue_id,
+            position: 1,
+            status: DownloadStatus::Paused,
+            auto_organize: false,
+            conflict_resolution: ConflictResolution::Ask,
+            conflict_complete: false,
+            size: None,
+            downloaded: 0,
+            error: None,
+            resume: None,
+            torrent_info_hash: None,
+            torrent_selected_files: None,
+            connections: Some(8),
+            added_at: now_unix(),
+            started_at: None,
+            finished_at: None,
+        }
+    }
+
+    fn pending_move_for(id: Uuid, old_dir: &Path, new_dir: &Path, filename: &str) -> PendingMove {
+        PendingMove {
+            download_id: id,
+            old_dir: old_dir.to_string_lossy().to_string(),
+            new_dir: new_dir.to_string_lossy().to_string(),
+            filename: filename.to_string(),
+            created_at: now_unix(),
+        }
+    }
+
+    #[test]
+    fn reconcile_pending_move_adopts_completed_move() {
+        let base = temp_case_dir("reconcile-moved");
+        let old_dir = base.join("old");
+        let new_dir = base.join("new");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+        std::fs::write(new_dir.join("file.bin.flit.part"), b"partial").unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let queue = store.default_queue().unwrap();
+        let id = Uuid::new_v4();
+        let mut rec = sample_http_record(
+            queue.id,
+            id,
+            &old_dir.to_string_lossy(),
+            "file.bin",
+        );
+        rec.auto_organize = true;
+        store.insert_download(&rec).unwrap();
+        let pending = pending_move_for(id, &old_dir, &new_dir, "file.bin");
+        store.record_pending_move(&pending).unwrap();
+        let mut records = vec![rec];
+        reconcile_pending_moves(&store, &mut records, &[pending]);
+        let expected_new = new_dir.to_string_lossy().to_string();
+        assert_eq!(records[0].save_dir, expected_new);
+        assert!(!records[0].auto_organize);
+        let stored = store.get_download(id).unwrap().unwrap();
+        assert_eq!(stored.save_dir, expected_new);
+        assert!(!stored.auto_organize);
+        assert!(store.list_pending_moves().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn reconcile_pending_move_removes_orphaned_copy_when_both_parts_exist() {
+        let base = temp_case_dir("reconcile-both");
+        let old_dir = base.join("old");
+        let new_dir = base.join("new");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+        let old_part = old_dir.join("file.bin.flit.part");
+        let new_part = new_dir.join("file.bin.flit.part");
+        std::fs::write(&old_part, b"old-partial").unwrap();
+        std::fs::write(&new_part, b"new-copy").unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let queue = store.default_queue().unwrap();
+        let id = Uuid::new_v4();
+        let old_dir_str = old_dir.to_string_lossy().to_string();
+        let rec = sample_http_record(queue.id, id, &old_dir_str, "file.bin");
+        store.insert_download(&rec).unwrap();
+        let pending = pending_move_for(id, &old_dir, &new_dir, "file.bin");
+        store.record_pending_move(&pending).unwrap();
+        let mut records = vec![rec];
+        reconcile_pending_moves(&store, &mut records, &[pending]);
+        assert_eq!(records[0].save_dir, old_dir_str);
+        assert_eq!(std::fs::read(&old_part).unwrap(), b"old-partial");
+        assert!(!new_part.exists());
+        assert_eq!(
+            store.get_download(id).unwrap().unwrap().save_dir,
+            old_dir_str
+        );
+        assert!(store.list_pending_moves().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn reconcile_pending_move_clears_stale_entry_for_missing_record() {
+        let base = temp_case_dir("reconcile-stale");
+        let old_dir = base.join("old");
+        let new_dir = base.join("new");
+        let store = Store::open_in_memory().unwrap();
+        let id = Uuid::new_v4();
+        let pending = pending_move_for(id, &old_dir, &new_dir, "file.bin");
+        store.record_pending_move(&pending).unwrap();
+        let mut records: Vec<DownloadRecord> = Vec::new();
+        reconcile_pending_moves(&store, &mut records, &[pending]);
+        assert!(records.is_empty());
+        assert!(store.list_pending_moves().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(base);
     }
 }

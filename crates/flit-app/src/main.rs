@@ -7,7 +7,6 @@ mod ui;
 use std::sync::Arc;
 
 use flit_core::{paths, Settings};
-use service::Command;
 
 fn usage() -> &'static str {
     "Flit — light, fast download & torrent manager\n\
@@ -308,7 +307,12 @@ fn main() -> eframe::Result<()> {
         }),
     );
 
-    shutdown_handle.send(Command::Shutdown);
+    let drained = runtime.block_on(
+        shutdown_handle.shutdown_and_wait(std::time::Duration::from_secs(5)),
+    );
+    if !drained {
+        tracing::warn!("Flit did not finish shutting down within 5 seconds; exiting anyway");
+    }
     drop(runtime);
     result
 }

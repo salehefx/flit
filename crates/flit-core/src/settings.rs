@@ -266,6 +266,24 @@ mod tests {
     }
 
     #[test]
+    fn save_replaces_existing_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut first = Settings::default();
+        first.default_connections = 2;
+        first.save(&path).unwrap();
+        let mut second = Settings::default();
+        second.default_connections = 12;
+        second.default_save_dir = "D:\\Updated".to_string();
+        second.save(&path).unwrap();
+        let (loaded, warning) = Settings::load_with_warning(&path);
+        assert!(warning.is_none());
+        assert_eq!(loaded.default_connections, 12);
+        assert_eq!(loaded.default_save_dir, "D:\\Updated");
+        assert!(!path.with_extension("toml.tmp").exists());
+    }
+
+    #[test]
     fn missing_file_returns_defaults_without_warning() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");

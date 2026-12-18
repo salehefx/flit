@@ -3,7 +3,11 @@
 #endif
 
 #define MyAppName "Flit"
-#define MyAppVersion "0.1.0"
+; build-installer.ps1 passes /DMyAppVersion=<workspace version> from Cargo.toml.
+; The fallback keeps manual ISCC compiles working.
+#ifndef MyAppVersion
+  #define MyAppVersion "0.1.1"
+#endif
 #define MyAppPublisher "Flit"
 #define MyAppExeName "flit.exe"
 
@@ -38,7 +42,7 @@ WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
 MinVersion=10.0
-VersionInfoVersion=0.1.0.0
+VersionInfoVersion={#MyAppVersion}.0
 VersionInfoProductName=Flit
 VersionInfoDescription=Flit Setup
 VersionInfoCompany=Flit

@@ -3862,12 +3862,7 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let queue = store.default_queue().unwrap();
         let id = Uuid::new_v4();
-        let mut rec = sample_http_record(
-            queue.id,
-            id,
-            &old_dir.to_string_lossy(),
-            "file.bin",
-        );
+        let mut rec = sample_http_record(queue.id, id, &old_dir.to_string_lossy(), "file.bin");
         rec.auto_organize = true;
         store.insert_download(&rec).unwrap();
         let pending = pending_move_for(id, &old_dir, &new_dir, "file.bin");

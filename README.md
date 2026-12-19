@@ -47,6 +47,10 @@ A release build is produced with:
 cargo build --release -p flit-app -p flit-host
 ```
 
+Release binaries (v0.1.2 and newer) link the MSVC C runtime statically via `.cargo/config.toml`, so
+they do **not** require the Microsoft Visual C++ 2015–2022 Redistributable on end-user PCs. Earlier
+v0.1.x releases were built against the dynamic runtime and need that redistributable installed.
+
 `flit.exe` and `flit-host.exe` must live in the same folder (Cargo puts both in
 `target\release` or `target\debug`).
 
@@ -59,7 +63,7 @@ automatically).
 # Portable folder under dist\Flit
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
 
-# Portable folder + per-user installer under dist\installer\Flit-Setup-0.1.1.exe
+# Portable folder + installer under dist\installer\Flit-Setup-0.1.2.exe
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 ```
 
@@ -71,12 +75,12 @@ icon, tray icon, installer and browser extension icons.
 
 ### Download
 
-Download the latest **Flit-Setup-0.1.1.exe** installer or portable zip from the
+Download the latest **Flit-Setup-0.1.2.exe** installer or portable zip from the
 [GitHub Releases page](https://github.com/salehefx/flit/releases/latest).
 
 ### Installer (recommended)
 
-Run `Flit-Setup-0.1.1.exe` (built locally at `dist\installer\Flit-Setup-0.1.1.exe`). It offers both modes:
+Run `Flit-Setup-0.1.2.exe` (built locally at `dist\installer\Flit-Setup-0.1.2.exe`). It offers both modes:
 
 - **Install for all users** — UAC prompt, installs to `C:\Program Files\Flit`, shortcuts and uninstaller are per-machine. Install/repair/update/uninstall require administrator approval.
 - **Install for me only** — no UAC prompt, installs to `%LOCALAPPDATA%\Programs\Flit`, shortcuts and uninstaller are per-user.
@@ -88,17 +92,18 @@ access-denied error.
 
 **Download folder behavior:**
 
-- **Install for me only:** a **Choose download folder** page lets you browse to where Flit should save files
-  (default `%USERPROFILE%\Downloads\Flit`). Setup creates that root plus `Torrents` and the category folders
-  (`Video`, `Music`, `Compressed`, `Images`, `Documents`, `Programs`, `Other`) and writes initial settings for the
-  current user.
-- **Install for all users (interactive):** the download-folder page is skipped because elevated setup cannot know
-  reliably which standard user's profile to configure. On first launch Flit creates
-  `%USERPROFILE%\Downloads\Flit`, the category folders and `Torrents` for the logged-in user and uses its normal
-  defaults. Change it later in Settings.
-- **`/DOWNLOADDIR=<folder>`:** works in both modes, including silent all-users installs
+- Both install modes show a **Choose download folder** page so you can browse to where Flit should save files.
+- **Install for me only:** the default is `%USERPROFILE%\Downloads\Flit`. Setup creates that root plus `Torrents`
+  and the category folders (`Video`, `Music`, `Compressed`, `Images`, `Documents`, `Programs`, `Other`) and writes
+  initial settings for the current user.
+- **Install for all users:** the default is `C:\Users\Public\Downloads\Flit`, a shared folder accessible to every
+  local Windows user (the installer grants standard users modify access and creates the category/Torrents
+  folders). Setup stores this as a machine-wide default; each Windows user without their own `config.toml` uses it
+  on first launch and can still change the downloads root later in Settings. Download history/database remains
+  per-user, so users share the folder but not the Flit UI history.
+- **`/DOWNLOADDIR=<folder>`:** overrides the page default in both modes, including silent installs
   (`Flit-Setup.exe /VERYSILENT /ALLUSERS /DOWNLOADDIR=D:\Downloads\Flit`). In that case the folder is created and
-  seed settings are written for the launching user.
+  seed settings are written for the launching user; an all-users install also stores the machine-wide default.
 - Existing `config.toml` is never overwritten by reinstalling or upgrading.
 
 The setup helper steps (`--init-defaults`, `--register-browser-host`, and the optional startup task's
@@ -130,7 +135,7 @@ startup entry for the user running the installer (`HKCU\...\Run`).
 
 ### Portable folder
 
-Extract `Flit-0.1.1-portable.zip` (or run the locally built `dist\Flit\flit.exe`) directly without
+Extract `Flit-0.1.2-portable.zip` (or run the locally built `dist\Flit\flit.exe`) directly without
 installing. `flit.exe` and `flit-host.exe` must stay together, and the portable folder still keeps
 its database/config/logs in `%LOCALAPPDATA%\Flit`. For browser integration from a portable copy,
 run `flit.exe --register-browser-host` once.
@@ -146,11 +151,11 @@ run `flit.exe --register-browser-host` once.
 - **Add Links** — opens a picker that reads the clipboard once. Paste a list of links (for
   example from a site's *Copy all links* button), click **Find Links**, let Flit check names
   and sizes, then tick the files you want and click **Download Selected** or **Download Later**.
-  Each row shows its **Folder** (auto category, `Torrents`, or an override). *Save to* can be
-  *Automatic by category* or a *Specific folder* (with **Browse…**); for selected rows use
-  **Set category**, **Choose folder…** to override their folder, or **Clear override** to return
-  to automatic rules. Checkboxes support Shift-click ranges, filtering by text/type, *Select all
-  filtered* and *Select none*. There is no background clipboard watcher.
+  Each row shows its **Folder** (auto category, `Torrents`, or the selected specific folder).
+  *Save to* can be *Automatic by category* or a *Specific folder*; click **Select folder…** to
+  choose a destination for the batch (this switches to *Specific folder* automatically).
+  Checkboxes support Shift-click ranges, filtering by text/type, *Select all filtered* and
+  *Select none*. There is no background clipboard watcher.
 - **Add Torrent** — paste a magnet link, a `.torrent` URL, or a local `.torrent` path (or drop a
   `.torrent` file onto the window), click **Fetch File List**, tick files, then download. Save
   location defaults to `<downloads root>\Torrents`; use **Browse…** for a different folder or
@@ -315,7 +320,7 @@ without it.
 | Logs | `%LOCALAPPDATA%\Flit\logs\flit.<date>.log` |
 | Torrent engine data / saved `.torrent` inputs | `%LOCALAPPDATA%\Flit\torrents\` |
 | Local IPC token | `%LOCALAPPDATA%\Flit\ipc.token` (regenerated each run) |
-| Default downloads root | `%USERPROFILE%\Downloads\Flit` (chosen on the installer's download-folder page; editable with Browse in Settings / add dialogs) |
+| Default downloads root | Per-user default `%USERPROFILE%\Downloads\Flit`; all-users default `C:\Users\Public\Downloads\Flit` (both chosen on the installer's download-folder page; editable with Browse in Settings / add dialogs) |
 | Category folders | `<root>\Video`, `Music`, `Compressed`, `Images`, `Documents`, `Programs`, `Other` |
 | Torrents folder | `<root>\Torrents` (always the default for torrents) |
 

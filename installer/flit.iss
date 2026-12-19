@@ -6,7 +6,7 @@
 ; build-installer.ps1 passes /DMyAppVersion=<workspace version> from Cargo.toml.
 ; The fallback keeps manual ISCC compiles working.
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.1"
+  #define MyAppVersion "0.1.2"
 #endif
 #define MyAppPublisher "Flit"
 #define MyAppExeName "flit.exe"
@@ -76,6 +76,9 @@ Root: HKCU; Subkey: "Software\Google\Chrome\NativeMessagingHosts\com.flit.host";
 Root: HKCU; Subkey: "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.flit.host"; ValueType: none; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Chromium\NativeMessagingHosts\com.flit.host"; ValueType: none; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\com.flit.host"; ValueType: none; Flags: uninsdeletekey
+; Machine-wide default downloads root for all-users installs. New Windows users without their
+; own config.toml pick this up on first launch; per-user Settings can still override it.
+Root: HKLM; Subkey: "Software\Flit"; ValueType: string; ValueName: "DefaultDownloadDir"; ValueData: "{code:GetDownloadDir}"; Flags: uninsdeletekey; Check: IsAdminInstallMode
 
 [Run]
 Filename: "{app}\flit.exe"; Description: "{cm:LaunchProgram,Flit}"; Flags: nowait postinstall skipifsilent
@@ -92,11 +95,6 @@ Type: filesandordirs; Name: "{localappdata}\Flit\native-host"
 var
   DownloadDirPage: TInputDirWizardPage;
   HelperWarnings: String;
-
-function ShouldInitDefaults(): Boolean;
-begin
-  Result := (not IsAdminInstallMode) or (ExpandConstant('{param:DOWNLOADDIR|}') <> '');
-end;
 
 procedure AddHelperWarning(const Msg: String);
 begin
@@ -145,6 +143,12 @@ begin
   ParamValue := ExpandConstant('{param:DOWNLOADDIR|}');
   if ParamValue <> '' then
     Result := ParamValue
+  else if IsAdminInstallMode then
+  begin
+    // Shared location writable by every local user; corresponds to C:\Users\Public\Downloads\Flit
+    // on a default Windows install while following a relocated Public profile.
+    Result := AddBackslash(ExtractFileDir(ExpandConstant('{commondocs}'))) + 'Downloads\Flit';
+  end
   else
   begin
     UserProfile := GetEnv('USERPROFILE');
@@ -156,17 +160,14 @@ end;
 
 procedure InitializeWizard();
 begin
-  if ShouldInitDefaults() then
-  begin
-    DownloadDirPage := CreateInputDirPage(wpSelectDir,
-      'Choose download folder',
-      'Where should Flit save downloaded files?',
-      'Setup creates category folders for normal downloads (Video, Music, Compressed, Images, Documents, Programs, Other) and a Torrents folder inside this folder. You can change this later in Flit Settings.',
-      False,
-      'New Folder');
-    DownloadDirPage.Add('Download folder:');
-    DownloadDirPage.Values[0] := GetDefaultDownloadDir();
-  end;
+  DownloadDirPage := CreateInputDirPage(wpSelectDir,
+    'Choose download folder',
+    'Where should Flit save downloaded files?',
+    'Setup creates category folders for normal downloads (Video, Music, Compressed, Images, Documents, Programs, Other) and a Torrents folder inside this folder. With "Install for all users" the default is a shared Public Downloads folder; you can change it later in Flit Settings.',
+    False,
+    'New Folder');
+  DownloadDirPage.Add('Download folder:');
+  DownloadDirPage.Values[0] := GetDefaultDownloadDir();
 end;
 
 function GetDownloadDir(Param: String): String;
@@ -177,21 +178,49 @@ begin
     Result := GetDefaultDownloadDir();
 end;
 
+function PrepareSharedDownloadDir(const Dir: String): Boolean;
+var
+  ResultCode: Integer;
+  Folders: array[0..7] of String;
+  I: Integer;
+begin
+  Result := ForceDirectories(Dir);
+  if not Result then Exit;
+  Folders[0] := 'Video';
+  Folders[1] := 'Music';
+  Folders[2] := 'Compressed';
+  Folders[3] := 'Images';
+  Folders[4] := 'Documents';
+  Folders[5] := 'Programs';
+  Folders[6] := 'Other';
+  Folders[7] := 'Torrents';
+  for I := 0 to 7 do
+    ForceDirectories(AddBackslash(Dir) + Folders[I]);
+  // Grant Builtin\Users modify rights (SID form works on localized Windows too) so every
+  // account can save into the shared root, including a custom folder under C:\.
+  Result := Exec('icacls.exe',
+    '"' + Dir + '" /grant *S-1-5-32-545:(OI)(CI)M /T /C /Q', '',
+    SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  Params: String;
+  Params, DownloadDir: String;
   Failed: Boolean;
 begin
   if CurStep = ssPostInstall then
   begin
     HelperWarnings := '';
     Failed := False;
-    if ShouldInitDefaults() then
+    DownloadDir := GetDownloadDir('');
+    if IsAdminInstallMode and not PrepareSharedDownloadDir(DownloadDir) then
     begin
-      Params := '--init-defaults --download-dir ' + AddQuotes(GetDownloadDir(''));
-      if not RunFlitHelper(Params, 'Creating your download folders...') then
-        Failed := True;
+      AddHelperWarning('Could not prepare the shared download folder ' + DownloadDir + '.');
+      Failed := True;
     end;
+    Params := '--init-defaults --download-dir ' + AddQuotes(DownloadDir);
+    if not RunFlitHelper(Params, 'Creating your download folders...') then
+      Failed := True;
     if not RunFlitHelper('--register-browser-host', 'Registering browser extension helper...') then
       Failed := True;
     if WizardIsTaskSelected('startup') then

@@ -79,6 +79,20 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Defaults for a brand-new user profile. An all-users installer can set a machine-wide
+    /// downloads root, which new users pick up before they have their own `config.toml`.
+    pub fn fresh_defaults() -> Self {
+        Self::fresh_defaults_with(crate::paths::machine_default_download_dir())
+    }
+
+    fn fresh_defaults_with(machine_root: Option<PathBuf>) -> Self {
+        let mut settings = Self::default();
+        if let Some(root) = machine_root.filter(|path| path.is_absolute()) {
+            settings.default_save_dir = root.to_string_lossy().to_string();
+        }
+        settings
+    }
+
     pub fn load(path: &std::path::Path) -> Self {
         let (settings, warning) = Self::load_with_warning(path);
         if let Some(warning) = warning {
@@ -94,7 +108,7 @@ impl Settings {
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return (Self::default(), None);
+                return (Self::fresh_defaults(), None);
             }
             Err(e) => {
                 let backup = path.with_extension("toml.bak");
@@ -233,6 +247,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fresh_defaults_use_machine_wide_root_when_absolute() {
+        let shared = std::env::temp_dir().join("FlitSharedDownloads");
+        let settings = Settings::fresh_defaults_with(Some(shared.clone()));
+        assert_eq!(settings.default_save_dir, shared.to_string_lossy());
+
+        let fallback = Settings::fresh_defaults_with(Some(PathBuf::from("relative\\path")));
+        assert_eq!(
+            fallback.default_save_dir,
+            Settings::default().default_save_dir
+        );
+    }
+
+    #[test]
     fn legacy_config_without_auto_organize_disables_sorting_and_keeps_folder() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -269,12 +296,16 @@ mod tests {
     fn save_replaces_existing_config_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let mut first = Settings::default();
-        first.default_connections = 2;
+        let first = Settings {
+            default_connections: 2,
+            ..Settings::default()
+        };
         first.save(&path).unwrap();
-        let mut second = Settings::default();
-        second.default_connections = 12;
-        second.default_save_dir = "D:\\Updated".to_string();
+        let second = Settings {
+            default_connections: 12,
+            default_save_dir: "D:\\Updated".to_string(),
+            ..Settings::default()
+        };
         second.save(&path).unwrap();
         let (loaded, warning) = Settings::load_with_warning(&path);
         assert!(warning.is_none());

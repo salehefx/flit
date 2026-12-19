@@ -6,6 +6,16 @@ Push-Location $root
 try {
     cargo build --release -p flit-app -p flit-host
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+    foreach ($exe in 'flit.exe','flit-host.exe') {
+        $exePath = Join-Path $root "target\release\$exe"
+        $bytes = [IO.File]::ReadAllBytes($exePath)
+        $text = [Text.Encoding]::ASCII.GetString($bytes)
+        foreach ($dll in 'VCRUNTIME140.dll','VCRUNTIME140_1.dll','MSVCP140.dll') {
+            if ($text.IndexOf($dll, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                throw "$exe still links the dynamic CRT ($dll); crt-static is not taking effect"
+            }
+        }
+    }
     $dist = Join-Path $root 'dist\Flit'
     if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
     New-Item -ItemType Directory -Path $dist | Out-Null

@@ -69,7 +69,7 @@ fn init_default_settings(
             "Existing Flit settings preserved; installer defaults were not changed.".to_string(),
         );
     }
-    let mut settings = Settings::default();
+    let mut settings = Settings::fresh_defaults();
     if let Some(dir) = download_dir
         .map(|d| d.trim().to_string())
         .filter(|d| !d.is_empty())
@@ -307,9 +307,8 @@ fn main() -> eframe::Result<()> {
         }),
     );
 
-    let drained = runtime.block_on(
-        shutdown_handle.shutdown_and_wait(std::time::Duration::from_secs(5)),
-    );
+    let drained =
+        runtime.block_on(shutdown_handle.shutdown_and_wait(std::time::Duration::from_secs(5)));
     if !drained {
         tracing::warn!("Flit did not finish shutting down within 5 seconds; exiting anyway");
     }

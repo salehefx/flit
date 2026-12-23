@@ -70,7 +70,17 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed" }
     $setup = Join-Path $root "dist\installer\Flit-Setup-$appVersion.exe"
     if (-not (Test-Path $setup)) { throw "Installer was not produced: $setup" }
+    $portableZip = Join-Path $root "dist\Flit-$appVersion-portable.zip"
+    Compress-Archive -Path (Join-Path $root 'dist\Flit\*') -DestinationPath $portableZip -Force
+    $checksumPath = Join-Path $root 'dist\SHA256SUMS.txt'
+    $checksumLines = foreach ($file in @($setup, $portableZip)) {
+        $hash = (Get-FileHash -Path $file -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$hash  $(Split-Path -Leaf $file)"
+    }
+    Set-Content -Path $checksumPath -Value $checksumLines -Encoding ascii
     Write-Host "Installer ready: $setup"
+    Write-Host "Portable zip ready: $portableZip"
+    Write-Host "Checksums ready: $checksumPath"
 } finally {
     Pop-Location
 }

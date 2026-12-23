@@ -52,6 +52,8 @@ pub struct Settings {
     pub browser_auto_capture: bool,
     /// Chrome/Brave extension ID used when registering the native messaging host.
     pub browser_extension_id: String,
+    /// Periodically check GitHub Releases for a newer Flit version.
+    pub check_for_updates: bool,
 }
 
 impl Default for Settings {
@@ -74,6 +76,7 @@ impl Default for Settings {
             global_download_limit_bps: 0,
             browser_auto_capture: true,
             browser_extension_id: String::new(),
+            check_for_updates: true,
         }
     }
 }
@@ -290,6 +293,21 @@ mod tests {
         assert_eq!(loaded.default_save_dir, original.default_save_dir);
         assert_eq!(loaded.categories, original.categories);
         assert_eq!(loaded.default_connections, original.default_connections);
+        assert!(loaded.check_for_updates);
+    }
+
+    #[test]
+    fn old_config_without_update_setting_enables_update_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "default_save_dir = 'D:\\\\Old'\nauto_organize = true\n",
+        )
+        .unwrap();
+        let (loaded, warning) = Settings::load_with_warning(&path);
+        assert!(warning.is_none());
+        assert!(loaded.check_for_updates);
     }
 
     #[test]

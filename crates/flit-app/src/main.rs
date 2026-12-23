@@ -3,6 +3,7 @@
 mod ipc;
 mod service;
 mod ui;
+mod update;
 
 use std::sync::Arc;
 
@@ -97,6 +98,13 @@ fn main() -> eframe::Result<()> {
     let _log_guard = init_logging();
 
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.iter().any(|a| a == "--apply-update") {
+        if let Some(index) = raw_args.iter().position(|a| a == "--apply-update") {
+            let code = update::run_apply_update(&raw_args[index + 1..]);
+            drop(_log_guard);
+            std::process::exit(code);
+        }
+    }
     if raw_args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{}", usage());
         return Ok(());

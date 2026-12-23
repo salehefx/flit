@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
@@ -48,6 +48,7 @@ librqbit = { version = "9.1.0", default-features = false, features = ["default-t
 windows-sys = { version = "0.59", features = [] }
 tempfile = "3"
 winresource = "0.1"
+sha2 = "0.10"
 
 flit-core = { path = "crates/flit-core" }
 flit-http = { path = "crates/flit-http" }

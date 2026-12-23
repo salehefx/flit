@@ -36,6 +36,24 @@ use crate::ipc::{self, IpcRequest, IpcResponse};
 pub const DEFAULT_RETRIES: u32 = 3;
 pub const RETRY_BACKOFF_SECS: u64 = 30;
 
+/// Open Explorer with `path` selected when supported; returns false so callers can fall back to
+/// opening the containing folder.
+fn reveal_in_explorer(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{}\"", path.display()))
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AddUrlItem {
     pub url: String,
@@ -908,19 +926,32 @@ impl AppService {
                 self.publish_snapshot();
             }
             Command::OpenFolder(id) => {
-                if let Some(rec) = self.records.get(&id) {
-                    let folder = rec
+                if let Some(rec) = self.records.get(&id).cloned() {
+                    let final_file = rec
                         .final_path
                         .as_ref()
-                        .filter(|p| !p.is_empty())
-                        .and_then(|p| PathBuf::from(p).parent().map(Path::to_path_buf))
+                        .filter(|p| !p.trim().is_empty())
+                        .map(PathBuf::from);
+                    let folder = final_file
+                        .as_ref()
+                        .and_then(|p| p.parent().map(Path::to_path_buf))
                         .unwrap_or_else(|| PathBuf::from(&rec.save_dir));
-                    if folder.exists() {
-                        if let Err(e) = open::that(&folder) {
-                            self.set_notice(format!("Could not open folder: {e}"), true);
+                    let revealed = final_file
+                        .as_ref()
+                        .filter(|p| p.is_file())
+                        .map(|p| reveal_in_explorer(p))
+                        .unwrap_or(false);
+                    if !revealed {
+                        if folder.exists() {
+                            if let Err(e) = open::that(&folder) {
+                                self.set_notice(format!("Could not open folder: {e}"), true);
+                            }
+                        } else {
+                            self.set_notice(
+                                format!("Folder not found: {}", folder.display()),
+                                true,
+                            );
                         }
-                    } else {
-                        self.set_notice(format!("Folder not found: {}", folder.display()), true);
                     }
                 }
                 self.publish_snapshot();

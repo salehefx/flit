@@ -6,7 +6,7 @@
 ; build-installer.ps1 passes /DMyAppVersion=<workspace version> from Cargo.toml.
 ; The fallback keeps manual ISCC compiles working.
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.2"
+  #define MyAppVersion "0.1.3"
 #endif
 #define MyAppPublisher "Flit"
 #define MyAppExeName "flit.exe"
@@ -78,7 +78,7 @@ Root: HKCU; Subkey: "Software\Chromium\NativeMessagingHosts\com.flit.host"; Valu
 Root: HKCU; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\com.flit.host"; ValueType: none; Flags: uninsdeletekey
 ; Machine-wide default downloads root for all-users installs. New Windows users without their
 ; own config.toml pick this up on first launch; per-user Settings can still override it.
-Root: HKLM; Subkey: "Software\Flit"; ValueType: string; ValueName: "DefaultDownloadDir"; ValueData: "{code:GetDownloadDir}"; Flags: uninsdeletekey; Check: IsAdminInstallMode
+Root: HKLM; Subkey: "Software\Flit"; ValueType: string; ValueName: "DefaultDownloadDir"; ValueData: "{code:GetDownloadDir}"; Flags: uninsdeletekey; Check: ShouldWriteMachineDownloadRoot
 
 [Run]
 Filename: "{app}\flit.exe"; Description: "{cm:LaunchProgram,Flit}"; Flags: nowait postinstall skipifsilent
@@ -95,6 +95,16 @@ Type: filesandordirs; Name: "{localappdata}\Flit\native-host"
 var
   DownloadDirPage: TInputDirWizardPage;
   HelperWarnings: String;
+
+function ShouldWriteMachineDownloadRoot(): Boolean;
+var
+  Existing: String;
+begin
+  // Preserve a custom machine-wide download root selected on the original all-users install
+  // when a silent in-app update upgrades Flit. Fresh installs have no value yet.
+  Result := IsAdminInstallMode and
+    not RegQueryStringValue(HKLM, 'Software\Flit', 'DefaultDownloadDir', Existing);
+end;
 
 procedure AddHelperWarning(const Msg: String);
 begin

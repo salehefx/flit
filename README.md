@@ -63,9 +63,13 @@ automatically).
 # Portable folder under dist\Flit
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
 
-# Portable folder + installer under dist\installer\Flit-Setup-0.1.2.exe
+# Portable folder + installer under dist\installer\Flit-Setup-0.1.3.exe
+# Also creates dist\Flit-0.1.3-portable.zip and dist\SHA256SUMS.txt
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 ```
+
+`dist\SHA256SUMS.txt` is required for in-app updates and must be uploaded with the installer and
+portable zip on each GitHub release.
 
 The icon assets under `assets\logo` (SVG source, PNG sizes and multi-resolution `flit.ico`) are
 generated from `scripts\make-icons.ps1`; the same artwork is used for the exe resources, window
@@ -75,12 +79,12 @@ icon, tray icon, installer and browser extension icons.
 
 ### Download
 
-Download the latest **Flit-Setup-0.1.2.exe** installer or portable zip from the
+Download the latest **Flit-Setup-0.1.3.exe** installer or portable zip from the
 [GitHub Releases page](https://github.com/salehefx/flit/releases/latest).
 
 ### Installer (recommended)
 
-Run `Flit-Setup-0.1.2.exe` (built locally at `dist\installer\Flit-Setup-0.1.2.exe`). It offers both modes:
+Run `Flit-Setup-0.1.3.exe` (built locally at `dist\installer\Flit-Setup-0.1.3.exe`). It offers both modes:
 
 - **Install for all users** — UAC prompt, installs to `C:\Program Files\Flit`, shortcuts and uninstaller are per-machine. Install/repair/update/uninstall require administrator approval.
 - **Install for me only** — no UAC prompt, installs to `%LOCALAPPDATA%\Programs\Flit`, shortcuts and uninstaller are per-user.
@@ -135,10 +139,24 @@ startup entry for the user running the installer (`HKCU\...\Run`).
 
 ### Portable folder
 
-Extract `Flit-0.1.2-portable.zip` (or run the locally built `dist\Flit\flit.exe`) directly without
+Extract `Flit-0.1.3-portable.zip` (or run the locally built `dist\Flit\flit.exe`) directly without
 installing. `flit.exe` and `flit-host.exe` must stay together, and the portable folder still keeps
 its database/config/logs in `%LOCALAPPDATA%\Flit`. For browser integration from a portable copy,
-run `flit.exe --register-browser-host` once.
+run `flit.exe --register-browser-host` once. Portable copies show in-app update notifications but
+do not install updates automatically; use the release page to download the new portable zip.
+
+### In-app updates
+
+- Installed copies check GitHub Releases for a newer version at most once a day (`Settings →
+  Check for updates automatically`), and **Check for updates** in Settings checks immediately.
+- When an update is available, the update dialog shows release notes and can download
+  `Flit-Setup-<version>.exe` while showing progress. The download is verified against the
+  release's `SHA256SUMS.txt` before it can be installed.
+- **Install and restart** closes Flit gracefully (active downloads checkpoint), runs the installer
+  silently in the same install mode, and relaunches Flit. All-users installs may still show a UAC
+  prompt.
+- If a release has no checksum file, automatic installation is disabled and only **View release**
+  is offered.
 
 ## Using Flit
 
@@ -191,14 +209,21 @@ run `flit.exe --register-browser-host` once.
 ### Download list
 
 - Toolbar: Add URL, Add Links, Add Torrent, Pause, Resume, Delete, Scheduler, Settings.
+- Status bar: item/active counts, total speed, **Pause all** and **Resume all**, and version.
+  Pause all applies to queued, probing, and downloading items; Resume all applies to paused and
+  failed items and works the same as the tray menu's Pause all / Resume all entries.
 - Sidebar: All / Unfinished / Finished / Downloads / Torrents and queues with running state.
-- Table: name, size, progress, speed, time left, status, queue.
-- Double-click a completed row to open it; double-click a running row for details. Right-click
-  for Details, Open file/folder, Pause/Resume, Copy source URL, Remove, or Delete with file.
+- Table: name, folder button, size, progress, speed, time left, status, queue, and added date/time
+  (local time; full timestamp on hover).
+- Click the folder icon next to a download to open its folder; completed files are opened in
+  Explorer with the file selected. Double-click a completed row to open it; double-click a running
+  row for details. Right-click anywhere on a row for Details, Open file/folder, Pause/Resume, Copy
+  source URL, Remove, or Delete with file.
 - Details show HTTP connection/segment progress and torrent state (ratio, uploaded bytes,
-  selected files), a per-download speed limit in KB/s (0 = unlimited), and **Change folder…** for
-  queued/paused downloads (paused HTTP downloads move their part file too). Completed files and
-  torrents that have already started cannot be moved from Flit yet.
+  selected files), added/started/finished timestamps, a per-download speed limit in KB/s
+  (0 = unlimited), and **Change folder…** for queued/paused downloads (paused HTTP downloads move
+  their part file too). Completed files and torrents that have already started cannot be moved
+  from Flit yet.
 - Closing the window hides to the tray while Flit keeps running. Choose **Exit** from the tray
   (or use the window close only when close-to-tray is disabled) to actually quit. The tray menu
   has Open Flit, Pause all, Resume all, and Exit.
@@ -385,9 +410,10 @@ gaps/repeated hours, missed one-time runs and countdown policy.
   browser-protected download may need to be re-handed from the browser if the site rejects
   cookie-less requests.
 - Seeding is off by default; per-torrent runtime speed limits are not in the UI yet.
-- Auto-update and code signing are not built yet. The installer is unsigned, so Windows
-  SmartScreen may show a warning when it is downloaded from the internet. Debug builds keep a
-  console window open; release builds hide it.
+- In-app updates support installed copies (checksum-verified installer download and silent
+  restart); portable copies still update from the release page. Code signing is not done yet, so
+  Windows SmartScreen may show an unknown-publisher warning for downloaded installers. Debug
+  builds keep a console window open; release builds hide it.
 - Windows 10 is supported by the code paths used but was not separately tested on a Windows 10
   machine during development.
 

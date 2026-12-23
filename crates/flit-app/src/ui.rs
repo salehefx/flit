@@ -24,6 +24,7 @@ use crate::service::{
     display_name, AddUrlItem, Command, PendingCollection, ScheduleDraft, UiDownload, UiHandle,
     UiSnapshot,
 };
+use crate::update::UpdateState;
 
 const ACCENT: Color32 = Color32::from_rgb(37, 99, 235);
 const GREEN: Color32 = Color32::from_rgb(22, 163, 74);
@@ -326,6 +327,7 @@ pub struct FlitApp {
     detail_limit_kbps: String,
     detail_limit_for: Option<Uuid>,
     conflict_dismissed: HashSet<Uuid>,
+    update: UpdateState,
 }
 
 impl FlitApp {
@@ -354,6 +356,7 @@ impl FlitApp {
             ),
             egui::TextureOptions::LINEAR,
         );
+        let startup_update_error = crate::update::take_startup_update_error();
         Self {
             handle,
             logo_texture,
@@ -370,9 +373,9 @@ impl FlitApp {
             filter_text: String::new(),
             last_focus_request: 0,
             last_notice_id: 0,
-            notice_text: String::new(),
-            notice_error: false,
-            notice_until: None,
+            notice_text: startup_update_error.clone().unwrap_or_default(),
+            notice_error: startup_update_error.is_some(),
+            notice_until: startup_update_error.map(|_| Instant::now() + Duration::from_secs(12)),
             last_collection_id: 0,
             next_token: 1,
             countdown_was_active: false,
@@ -394,6 +397,7 @@ impl FlitApp {
             detail_limit_kbps: "0".to_string(),
             detail_limit_for: None,
             conflict_dismissed: HashSet::new(),
+            update: UpdateState::new(),
         }
     }
 
@@ -432,26 +436,10 @@ impl FlitApp {
                 self.show_window(ctx);
             } else if event.id == tray.pause_id {
                 let snap = self.handle.snapshot();
-                for d in &snap.downloads {
-                    if matches!(
-                        d.record.status,
-                        DownloadStatus::Downloading
-                            | DownloadStatus::Probing
-                            | DownloadStatus::Queued
-                    ) {
-                        self.handle.send(Command::PauseDownload(d.record.id));
-                    }
-                }
+                self.pause_all(&snap);
             } else if event.id == tray.resume_id {
                 let snap = self.handle.snapshot();
-                for d in &snap.downloads {
-                    if matches!(
-                        d.record.status,
-                        DownloadStatus::Paused | DownloadStatus::Failed
-                    ) {
-                        self.handle.send(Command::ResumeDownload(d.record.id));
-                    }
-                }
+                self.resume_all(&snap);
             } else if event.id == tray.exit_id {
                 self.exit_app(ctx);
             }
@@ -819,6 +807,28 @@ impl FlitApp {
         snap.downloads.iter().find(|d| d.record.id == id)
     }
 
+    fn pause_all(&self, snap: &UiSnapshot) {
+        for d in &snap.downloads {
+            if matches!(
+                d.record.status,
+                DownloadStatus::Downloading | DownloadStatus::Probing | DownloadStatus::Queued
+            ) {
+                self.handle.send(Command::PauseDownload(d.record.id));
+            }
+        }
+    }
+
+    fn resume_all(&self, snap: &UiSnapshot) {
+        for d in &snap.downloads {
+            if matches!(
+                d.record.status,
+                DownloadStatus::Paused | DownloadStatus::Failed
+            ) {
+                self.handle.send(Command::ResumeDownload(d.record.id));
+            }
+        }
+    }
+
     fn show_sidebar(&mut self, ui: &mut egui::Ui, snap: &UiSnapshot) {
         egui::Panel::left("flit_sidebar")
             .resizable(false)
@@ -985,6 +995,44 @@ impl FlitApp {
                                 .size(11.5)
                                 .color(ui.visuals().weak_text_color()),
                         );
+                        if let Some(info) = &self.update.latest {
+                            if ui
+                                .add(egui::Button::new("Update available").small())
+                                .on_hover_text(format!("Flit {} is available", info.version))
+                                .clicked()
+                            {
+                                self.update.dialog_open = true;
+                            }
+                        }
+                        ui.separator();
+                        let can_resume_all = snap.downloads.iter().any(|d| {
+                            matches!(
+                                d.record.status,
+                                DownloadStatus::Paused | DownloadStatus::Failed
+                            )
+                        });
+                        if ui
+                            .add_enabled(can_resume_all, egui::Button::new("Resume all").small())
+                            .on_hover_text("Resume all paused or failed downloads")
+                            .clicked()
+                        {
+                            self.resume_all(snap);
+                        }
+                        let can_pause_all = snap.downloads.iter().any(|d| {
+                            matches!(
+                                d.record.status,
+                                DownloadStatus::Downloading
+                                    | DownloadStatus::Probing
+                                    | DownloadStatus::Queued
+                            )
+                        });
+                        if ui
+                            .add_enabled(can_pause_all, egui::Button::new("Pause all").small())
+                            .on_hover_text("Pause all active and queued downloads")
+                            .clicked()
+                        {
+                            self.pause_all(snap);
+                        }
                     });
                 });
             });
@@ -1116,25 +1164,29 @@ impl FlitApp {
                 .resizable(true)
                 .sense(Sense::click())
                 .cell_layout(Layout::left_to_right(Align::Center))
-                .column(Column::exact(30.0))
-                .column(Column::remainder().at_least(130.0).clip(true))
-                .column(Column::exact(72.0))
-                .column(Column::exact(112.0))
-                .column(Column::exact(82.0))
+                .column(Column::exact(26.0))
+                .column(Column::remainder().at_least(110.0).clip(true))
+                .column(Column::exact(26.0))
                 .column(Column::exact(62.0))
-                .column(Column::exact(94.0))
-                .column(Column::exact(88.0));
+                .column(Column::exact(98.0))
+                .column(Column::exact(72.0))
+                .column(Column::exact(62.0))
+                .column(Column::exact(92.0))
+                .column(Column::exact(74.0))
+                .column(Column::exact(116.0));
             table
                 .header(26.0, |mut header| {
                     for title in [
                         "",
                         "Name",
+                        "",
                         "Size",
                         "Progress",
                         "Speed",
                         "Time left",
                         "Status",
                         "Queue",
+                        "Added",
                     ] {
                         header.col(|ui| {
                             ui.label(
@@ -1163,11 +1215,12 @@ impl FlitApp {
                             } else {
                                 name
                             };
-                            ui.add(
-                                egui::Label::new(RichText::new(text).size(13.5))
-                                    .truncate()
-                                    .sense(Sense::click()),
-                            );
+                            ui.add(egui::Label::new(RichText::new(text).size(13.5)).truncate());
+                        });
+                        row.col(|ui| {
+                            if folder_icon_button(ui) {
+                                action = RowAction::OpenFolder(id);
+                            }
                         });
                         row.col(|ui| {
                             ui.label(RichText::new(format_size_opt(d.record.size)).size(12.5));
@@ -1176,7 +1229,7 @@ impl FlitApp {
                             let frac = d.record.progress_fraction();
                             if let Some(frac) = frac {
                                 let bar = egui::ProgressBar::new(frac)
-                                    .desired_width(98.0)
+                                    .desired_width(84.0)
                                     .show_percentage()
                                     .fill(if d.record.status == DownloadStatus::Failed {
                                         RED
@@ -1237,6 +1290,18 @@ impl FlitApp {
                                 .truncate(),
                             );
                         });
+                        row.col(|ui| {
+                            let added = format_local_timestamp(d.record.added_at, false);
+                            let resp = ui.add(
+                                egui::Label::new(
+                                    RichText::new(added)
+                                        .size(12.0)
+                                        .color(ui.visuals().weak_text_color()),
+                                )
+                                .truncate(),
+                            );
+                            resp.on_hover_text(format_local_timestamp(d.record.added_at, true));
+                        });
 
                         let resp = row.response();
                         if resp.clicked() {
@@ -1250,7 +1315,7 @@ impl FlitApp {
                                 new_details = Some(id);
                             }
                         }
-                        resp.context_menu(|ui| {
+                        resp.container_context_menu(|ui| {
                             if ui.button("Details").clicked() {
                                 action = RowAction::Details(id);
                                 ui.close();
@@ -2869,6 +2934,25 @@ impl FlitApp {
                             format!("{}\\{}", d.record.save_dir, d.record.filename)
                         }));
                         ui.end_row();
+                        ui.label(RichText::new("Added").color(ui.visuals().weak_text_color()));
+                        ui.label(format_local_timestamp(d.record.added_at, true));
+                        ui.end_row();
+                        ui.label(RichText::new("Started").color(ui.visuals().weak_text_color()));
+                        ui.label(
+                            d.record
+                                .started_at
+                                .map(|ts| format_local_timestamp(ts, true))
+                                .unwrap_or_else(|| "—".to_string()),
+                        );
+                        ui.end_row();
+                        ui.label(RichText::new("Finished").color(ui.visuals().weak_text_color()));
+                        ui.label(
+                            d.record
+                                .finished_at
+                                .map(|ts| format_local_timestamp(ts, true))
+                                .unwrap_or_else(|| "—".to_string()),
+                        );
+                        ui.end_row();
                         ui.label(RichText::new("Queue").color(ui.visuals().weak_text_color()));
                         ui.label(
                             snap.queues
@@ -3455,6 +3539,12 @@ impl FlitApp {
         let mut save = false;
         let mut register = false;
         let mut close = false;
+        let mut check_updates = false;
+        let mut show_update = false;
+        let update_status = self.update.status_line();
+        let update_checking = self.update.checking;
+        let has_update = self.update.latest.is_some();
+        let update_error = self.update.error.is_some();
         {
             let state = &mut self.settings;
             egui::Window::new("Settings")
@@ -3666,6 +3756,33 @@ impl FlitApp {
                             ui.add_space(6.0);
                             ui.label(RichText::new(err).color(RED));
                         }
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("UPDATES").size(11.0).strong().color(ui.visuals().weak_text_color()));
+                        ui.checkbox(
+                            &mut state.form.check_for_updates,
+                            "Check for updates automatically (at most once a day)",
+                        );
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !update_checking,
+                                    egui::Button::new("Check for updates"),
+                                )
+                                .clicked()
+                            {
+                                check_updates = true;
+                            }
+                            if has_update && ui.button("Show update").clicked() {
+                                show_update = true;
+                            }
+                            if !update_status.is_empty() {
+                                ui.label(
+                                    RichText::new(&update_status)
+                                        .size(11.5)
+                                        .color(if update_error { RED } else { ui.visuals().weak_text_color() }),
+                                );
+                            }
+                        });
                         ui.add_space(10.0);
                         ui.separator();
                         ui.horizontal(|ui| {
@@ -3700,6 +3817,13 @@ impl FlitApp {
             self.handle.send(Command::RegisterNativeHost {
                 extension_id: self.settings.form.browser_extension_id.clone(),
             });
+        }
+        if check_updates {
+            self.update
+                .start_check(&self.runtime, &self.probe_client, true);
+        }
+        if show_update {
+            self.update.dialog_open = true;
         }
         if close || !open {
             self.settings.open = false;
@@ -3800,6 +3924,188 @@ impl FlitApp {
         self.notice_error = true;
         self.notice_until = Some(Instant::now() + Duration::from_secs(6));
     }
+
+    fn show_update_dialog(&mut self, ctx: &egui::Context) {
+        if !self.update.dialog_open {
+            return;
+        }
+        let Some(info) = self.update.latest.clone() else {
+            self.update.dialog_open = false;
+            return;
+        };
+        let downloading = self.update.downloading;
+        let downloaded = self.update.downloaded;
+        let total = self.update.total;
+        let downloaded_installer = self.update.downloaded_installer.clone();
+        let install_error = self.update.install_error.clone();
+        let scope = self.update.scope;
+        let can_install = self.update.can_auto_install();
+        let has_checksum = info
+            .installer
+            .as_ref()
+            .and_then(|asset| asset.sha256.as_ref())
+            .is_some();
+        let screen = ctx.content_rect();
+        let width = (screen.width() - 48.0).clamp(380.0, 660.0);
+        let notes_max_height = (screen.height() * 0.32).clamp(90.0, 260.0);
+        let mut close = false;
+        let mut view = false;
+        let mut download_now = false;
+        let mut cancel = false;
+        let mut install = false;
+        let modal = egui::Modal::new(egui::Id::unique("flit_update_modal")).show(ctx, |ui| {
+            ui.set_width(width);
+            ui.horizontal(|ui| {
+                ui.heading(format!("Update available — Flit {}", info.version));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("✕").on_hover_text("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(format!(
+                    "Installed: {} · Latest: {}",
+                    env!("CARGO_PKG_VERSION"),
+                    info.version
+                ))
+                .size(11.5)
+                .color(ui.visuals().weak_text_color()),
+            );
+            ui.add_space(4.0);
+            if downloaded_installer.is_none() && !downloading {
+                ui.label(RichText::new("Release notes").size(12.0).strong());
+                egui::ScrollArea::vertical()
+                    .id_salt("update_notes")
+                    .max_height(notes_max_height)
+                    .show(ui, |ui| {
+                        let notes = info.notes.trim();
+                        ui.label(
+                            RichText::new(if notes.is_empty() {
+                                "No release notes were provided for this version."
+                            } else {
+                                notes
+                            })
+                            .size(12.0),
+                        );
+                    });
+            }
+            if downloading {
+                ui.add_space(8.0);
+                let fraction = total
+                    .filter(|total| *total > 0)
+                    .map(|total| (downloaded as f32 / total as f32).clamp(0.0, 1.0));
+                if let Some(frac) = fraction {
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(ui.available_width())
+                            .show_percentage(),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Downloading Flit {} installer… {} / {}",
+                            info.version,
+                            format_size(downloaded),
+                            format_size(total.unwrap_or(0))
+                        ))
+                        .size(11.5)
+                        .color(ui.visuals().weak_text_color()),
+                    );
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new());
+                        ui.label(format!(
+                            "Downloading Flit {} installer… {}",
+                            info.version,
+                            format_size(downloaded)
+                        ));
+                    });
+                }
+            } else if downloaded_installer.is_some() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "The installer has been downloaded and its SHA-256 checksum verified.",
+                    )
+                    .size(12.0),
+                );
+                ui.label(
+                    RichText::new(
+                        "Installing will close Flit, pause active downloads with checkpoints, update, and restart.",
+                    )
+                    .size(11.5)
+                    .color(ui.visuals().weak_text_color()),
+                );
+            } else if !can_install {
+                ui.add_space(6.0);
+                let message = if scope == flit_platform::InstallScope::Portable {
+                    "This is a portable copy of Flit. Automatic installation is only available for installer-managed copies; use View release to download the portable zip."
+                } else if info.installer.is_none() {
+                    "This release does not include an installer asset."
+                } else if !has_checksum {
+                    "This release does not publish a SHA-256 checksum for the installer, so automatic installation is disabled."
+                } else {
+                    "Automatic installation is not available for this release."
+                };
+                ui.label(RichText::new(message).size(12.0).color(AMBER));
+            }
+            if let Some(err) = &install_error {
+                ui.add_space(4.0);
+                ui.label(RichText::new(err).color(RED).size(12.0));
+            }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                if let Some(path) = &downloaded_installer {
+                    if ui.add(primary_button("Install and restart")).clicked() {
+                        install = true;
+                    }
+                    if ui.button("Open updates folder").clicked() {
+                        if let Some(folder) = path.parent() {
+                            let _ = open::that(folder);
+                        }
+                    }
+                } else if downloading {
+                    if ui.button("Cancel download").clicked() {
+                        cancel = true;
+                    }
+                } else if can_install && ui.add(primary_button("Update now")).clicked() {
+                    download_now = true;
+                }
+                if !info.html_url.is_empty() && ui.button("View release").clicked() {
+                    view = true;
+                }
+                if ui.button("Later").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if modal.should_close() {
+            close = true;
+        }
+        if close {
+            self.update.dialog_open = false;
+        }
+        if view {
+            let _ = open::that(&info.html_url);
+        }
+        if download_now {
+            self.update
+                .start_download(&self.runtime, &self.probe_client, info.clone());
+        }
+        if cancel {
+            self.update.cancel_download();
+        }
+        if install {
+            match self.update.begin_install() {
+                Ok(()) => {
+                    self.update.dialog_open = false;
+                    self.exit_app(ctx);
+                }
+                Err(e) => self.update.install_error = Some(e),
+            }
+        }
+    }
 }
 
 impl eframe::App for FlitApp {
@@ -3807,6 +4113,11 @@ impl eframe::App for FlitApp {
         let snap = self.handle.snapshot();
         self.poll_link_probes();
         self.poll_tray(ctx);
+        self.update.poll();
+        let runtime = self.runtime.clone();
+        let client = self.probe_client.clone();
+        self.update
+            .start_auto_check_if_due(snap.settings.check_for_updates, &runtime, &client);
         self.update_theme(ctx, snap.settings.theme);
         self.handle_snapshot_side_effects(ctx, &snap);
     }
@@ -3826,6 +4137,7 @@ impl eframe::App for FlitApp {
         self.show_torrent_dialog(&ctx, &snap);
         self.show_scheduler_window(&ctx, &snap);
         self.show_settings_window(&ctx);
+        self.show_update_dialog(&ctx);
         self.show_details_window(&ctx, &snap);
         self.show_delete_confirm(&ctx);
         self.show_conflict_window(&ctx, &snap);
@@ -3917,6 +4229,9 @@ fn customize_theme(ctx: &egui::Context, pref: ThemePreference) {
         style.spacing.button_padding = Vec2::new(10.0, 5.0);
         style.spacing.interact_size = Vec2::new(36.0, 28.0);
         style.spacing.scroll.bar_width = 10.0;
+        // Labels in this desktop UI are not editable text: keeping them non-interactive avoids
+        // I-beam cursors and stops child widgets from breaking table row hover highlights.
+        style.interaction.selectable_labels = false;
         style.text_styles.insert(
             egui::TextStyle::Body,
             FontId::new(14.0, FontFamily::Proportional),
@@ -4116,6 +4431,52 @@ fn queue_combo(ui: &mut egui::Ui, id: &str, queues: &[QueueRecord], selected: &m
             }
         });
     changed
+}
+
+/// Painted folder glyph that deliberately uses a hover-only sense and detects clicks manually.
+/// Making it a real interactive widget would cover the table row response and break its hover
+/// highlight when the pointer crosses the icon.
+fn folder_icon_button(ui: &mut egui::Ui) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+    let hovered = response.hovered() || ui.rect_contains_pointer(rect);
+    let clicked = hovered && ui.input(|i| i.pointer.primary_clicked());
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(rect, 3.0, ui.visuals().widgets.hovered.bg_fill);
+    }
+    let color = if hovered {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let r = rect.shrink(3.0);
+    let tab = egui::Rect::from_min_max(
+        egui::pos2(r.left() + 1.0, r.top() + 0.5),
+        egui::pos2(r.left() + 6.5, r.top() + 3.5),
+    );
+    let body = egui::Rect::from_min_max(
+        egui::pos2(r.left() + 0.5, r.top() + 2.5),
+        egui::pos2(r.right() - 0.5, r.bottom() - 1.0),
+    );
+    ui.painter().rect_filled(tab, 1.0, color);
+    ui.painter().rect_filled(body, 1.5, color);
+    response.on_hover_text("Open download folder");
+    clicked
+}
+
+fn format_local_timestamp(ts: i64, include_seconds: bool) -> String {
+    match chrono::DateTime::from_timestamp(ts, 0) {
+        Some(dt) => dt
+            .with_timezone(&Local)
+            .format(if include_seconds {
+                "%Y-%m-%d %H:%M:%S"
+            } else {
+                "%Y-%m-%d %H:%M"
+            })
+            .to_string(),
+        None => "—".to_string(),
+    }
 }
 
 fn status_icon(rec: &DownloadRecord, seeding: bool) -> (&'static str, Color32) {

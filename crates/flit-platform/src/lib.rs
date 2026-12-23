@@ -217,6 +217,151 @@ pub fn show_error_dialog(title: &str, message: &str) {
     }
 }
 
+/// How the currently running `flit.exe` was installed, based on the Inno Setup uninstall entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallScope {
+    PerUser,
+    AllUsers,
+    Portable,
+}
+
+impl InstallScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PerUser => "per-user",
+            Self::AllUsers => "all-users",
+            Self::Portable => "portable",
+        }
+    }
+
+    pub fn from_arg(value: &str) -> Option<Self> {
+        match value {
+            "per-user" => Some(Self::PerUser),
+            "all-users" => Some(Self::AllUsers),
+            "portable" => Some(Self::Portable),
+            _ => None,
+        }
+    }
+}
+
+/// Detect whether `exe_path` belongs to an Inno Setup per-user or all-users installation.
+/// Anything else (e.g. a portable folder) returns `Portable`.
+pub fn detect_install_scope(exe_path: &Path) -> InstallScope {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+        let exe_folder = exe_path.parent().unwrap_or(exe_path);
+        for (scope, hkey) in [
+            (
+                InstallScope::PerUser,
+                windows_sys::Win32::System::Registry::HKEY_CURRENT_USER,
+            ),
+            (InstallScope::AllUsers, HKEY_LOCAL_MACHINE),
+        ] {
+            for value in ["InstallLocation", "Inno Setup: App Path"] {
+                if let Some(installed) = registry_string(hkey, INNO_UNINSTALL_KEY, value) {
+                    if same_folder(Path::new(&installed), exe_folder) {
+                        return scope;
+                    }
+                }
+            }
+        }
+        InstallScope::Portable
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = exe_path;
+        InstallScope::Portable
+    }
+}
+
+const INNO_UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{7E4B0C52-3F6D-4A0B-9D1B-5A8A2B9C6E41}_is1";
+
+fn same_folder(a: &Path, b: &Path) -> bool {
+    fn normalize(path: &Path) -> String {
+        std::fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase()
+    }
+    normalize(a) == normalize(b)
+}
+
+#[cfg(windows)]
+fn registry_string(
+    root: windows_sys::Win32::System::Registry::HKEY,
+    subkey: &str,
+    value: &str,
+) -> Option<String> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ};
+
+    let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain(Some(0)).collect() };
+    let subkey_w = wide(subkey);
+    let value_w = wide(value);
+    let mut size: u32 = 0;
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            subkey_w.as_ptr(),
+            value_w.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    if status != ERROR_SUCCESS || size < 2 {
+        return None;
+    }
+    let mut buffer = vec![0u16; (size as usize).div_ceil(2)];
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            subkey_w.as_ptr(),
+            value_w.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    let text = String::from_utf16_lossy(&buffer[..len]);
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Wait until `pid` has exited, or until `timeout` elapses. Returns true if the process is gone.
+pub fn wait_for_process_exit(pid: u32, timeout: std::time::Duration) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        };
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        if handle.is_null() {
+            return true;
+        }
+        let millis = timeout.as_millis().min(u32::MAX as u128) as u32;
+        let result = unsafe { WaitForSingleObject(handle, millis) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        result == WAIT_OBJECT_0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, timeout);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

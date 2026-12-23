@@ -181,7 +181,7 @@ fn main() -> eframe::Result<()> {
     }
     let mut start_hidden = false;
     let mut targets: Vec<String> = Vec::new();
-    for arg in raw_args {
+    for arg in &raw_args {
         match arg.as_str() {
             "--tray" | "--minimized" => start_hidden = true,
             a if a.starts_with("--") => {
@@ -203,6 +203,19 @@ fn main() -> eframe::Result<()> {
             std::process::exit(1);
         }
     };
+
+    // Headless graceful-shutdown helper used by installers/uninstallers. Exits quietly when no
+    // Flit instance is running and never launches the UI.
+    if raw_args.iter().any(|a| a == "--exit") {
+        let sent = runtime.block_on(ipc::request_running_shutdown());
+        tracing::info!(
+            "shutdown request {}",
+            if sent { "delivered" } else { "not delivered" }
+        );
+        drop(runtime);
+        drop(_log_guard);
+        return Ok(());
+    }
 
     // Hand off to an already-running instance if there is one. Each forwarded target gets a
     // stable request id so retries after a timeout are idempotent.

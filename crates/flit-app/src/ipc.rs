@@ -20,6 +20,7 @@ pub enum IpcRequest {
         target: Option<String>,
         request_id: Option<String>,
     },
+    Shutdown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,6 +58,7 @@ pub fn parse_browser_request(value: &Value) -> Result<IpcRequest, String> {
         .ok_or_else(|| "missing message type".to_string())?;
     match kind {
         "ping" => Ok(IpcRequest::Ping),
+        "shutdown" => Ok(IpcRequest::Shutdown),
         "capture_download" => serde_json::from_value::<flit_core::BrowserCapture>(value.clone())
             .map(IpcRequest::CaptureDownload)
             .map_err(|e| format!("invalid capture_download: {e}")),
@@ -323,6 +325,51 @@ pub async fn try_forward_to_running(target: Option<String>, request_id: Option<S
 
 #[cfg(not(windows))]
 pub async fn try_forward_to_running(_target: Option<String>, _request_id: Option<String>) -> bool {
+    false
+}
+
+/// Ask a running Flit instance to shut down gracefully (used by `flit.exe --exit` and the
+/// installer/uninstaller so they can replace files without hanging on a tray-hidden app).
+#[cfg(windows)]
+pub async fn request_running_shutdown() -> bool {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    let Some(token) = read_ipc_token() else {
+        return false;
+    };
+    let exchange = async {
+        let stream = ClientOptions::new().open(paths::IPC_PIPE_NAME)?;
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        let mut payload = serde_json::json!({
+            "token": token,
+            "request": { "type": "shutdown" }
+        })
+        .to_string();
+        payload.push('\n');
+        write_half.write_all(payload.as_bytes()).await?;
+        write_half.flush().await?;
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "no response",
+            ));
+        }
+        Ok::<String, std::io::Error>(line)
+    };
+    match tokio::time::timeout(Duration::from_millis(1500), exchange).await {
+        Ok(Ok(line)) => serde_json::from_str::<Value>(line.trim())
+            .map(|value| value.get("ok").and_then(Value::as_bool).unwrap_or(false))
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+#[cfg(not(windows))]
+pub async fn request_running_shutdown() -> bool {
     false
 }
 

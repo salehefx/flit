@@ -63,8 +63,8 @@ automatically).
 # Portable folder under dist\Flit
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
 
-# Portable folder + installer under dist\installer\Flit-Setup-0.1.3.exe
-# Also creates dist\Flit-0.1.3-portable.zip and dist\SHA256SUMS.txt
+# Portable folder + installer under dist\installer\Flit-Setup-0.1.4.exe
+# Also creates dist\Flit-0.1.4-portable.zip and dist\SHA256SUMS.txt
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 ```
 
@@ -79,12 +79,12 @@ icon, tray icon, installer and browser extension icons.
 
 ### Download
 
-Download the latest **Flit-Setup-0.1.3.exe** installer or portable zip from the
+Download the latest **Flit-Setup-0.1.4.exe** installer or portable zip from the
 [GitHub Releases page](https://github.com/salehefx/flit/releases/latest).
 
 ### Installer (recommended)
 
-Run `Flit-Setup-0.1.3.exe` (built locally at `dist\installer\Flit-Setup-0.1.3.exe`). It offers both modes:
+Run `Flit-Setup-0.1.4.exe` (built locally at `dist\installer\Flit-Setup-0.1.4.exe`). It offers both modes:
 
 - **Install for all users** — UAC prompt, installs to `C:\Program Files\Flit`, shortcuts and uninstaller are per-machine. Install/repair/update/uninstall require administrator approval.
 - **Install for me only** — no UAC prompt, installs to `%LOCALAPPDATA%\Programs\Flit`, shortcuts and uninstaller are per-user.
@@ -109,6 +109,9 @@ access-denied error.
   (`Flit-Setup.exe /VERYSILENT /ALLUSERS /DOWNLOADDIR=D:\Downloads\Flit`). In that case the folder is created and
   seed settings are written for the launching user; an all-users install also stores the machine-wide default.
 - Existing `config.toml` is never overwritten by reinstalling or upgrading.
+- If Flit is running when Setup starts, the installer asks it to exit gracefully through
+  `flit.exe --exit` (downloads checkpoint, tray-hidden window closes too). Older Flit versions that
+  predate `--exit` get a clear prompt to exit Flit from the tray and retry instead of hanging.
 
 The setup helper steps (`--init-defaults`, `--register-browser-host`, and the optional startup task's
 `--set-startup`) run as the original user via `runasoriginaluser`/`ExecAsOriginalUser`, so with standard User
@@ -137,9 +140,15 @@ startup entry for the user running the installer (`HKCU\...\Run`).
   Settings), browser host registry keys and the native host manifest; your
   download database/config/logs under `%LOCALAPPDATA%\Flit` are kept.
 
+### Settings layout
+
+Settings uses a left navigation list (**Downloads**, **Category folders**, **Appearance & startup**,
+**Torrents**, **Browser integration**, **Updates**) with the selected section shown on the right
+and **Save settings** / **Close** always visible at the bottom.
+
 ### Portable folder
 
-Extract `Flit-0.1.3-portable.zip` (or run the locally built `dist\Flit\flit.exe`) directly without
+Extract `Flit-0.1.4-portable.zip` (or run the locally built `dist\Flit\flit.exe`) directly without
 installing. `flit.exe` and `flit-host.exe` must stay together, and the portable folder still keeps
 its database/config/logs in `%LOCALAPPDATA%\Flit`. For browser integration from a portable copy,
 run `flit.exe --register-browser-host` once. Portable copies show in-app update notifications but
@@ -157,6 +166,8 @@ do not install updates automatically; use the release page to download the new p
   prompt.
 - If a release has no checksum file, automatic installation is disabled and only **View release**
   is offered.
+- When an update is available, a banner appears below the toolbar and a filled accent button
+  (`Update to <version>`) appears in the status bar. Settings also highlights the Updates section.
 
 ## Using Flit
 

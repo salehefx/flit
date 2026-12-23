@@ -66,6 +66,7 @@ struct ReleaseAsset {
 
 pub struct UpdateState {
     pub dialog_open: bool,
+    pub banner_dismissed: Option<String>,
     pub checking: bool,
     manual_check: bool,
     pub latest: Option<UpdateInfo>,
@@ -91,6 +92,7 @@ impl UpdateState {
             .unwrap_or(InstallScope::Portable);
         Self {
             dialog_open: false,
+            banner_dismissed: None,
             checking: false,
             manual_check: false,
             latest: None,

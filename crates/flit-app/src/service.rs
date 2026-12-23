@@ -3475,6 +3475,11 @@ impl AppService {
                 }
                 IpcResponse::accepted()
             }
+            IpcRequest::Shutdown => {
+                self.exit_requested = true;
+                self.publish_snapshot();
+                IpcResponse::accepted()
+            }
         }
     }
 

@@ -6,7 +6,7 @@
 ; build-installer.ps1 passes /DMyAppVersion=<workspace version> from Cargo.toml.
 ; The fallback keeps manual ISCC compiles working.
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.3"
+  #define MyAppVersion "0.1.4"
 #endif
 #define MyAppPublisher "Flit"
 #define MyAppExeName "flit.exe"
@@ -39,7 +39,9 @@ LicenseFile=..\LICENSE
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
-CloseApplications=yes
+; Flit hides to the tray on WM_CLOSE, so Inno's automatic Restart Manager close would leave the
+; process running. We ask Flit to exit gracefully through --exit in PrepareToInstall instead.
+CloseApplications=no
 RestartApplications=no
 MinVersion=10.0
 VersionInfoVersion={#MyAppVersion}.0
@@ -104,6 +106,61 @@ begin
   // when a silent in-app update upgrades Flit. Fresh installs have no value yet.
   Result := IsAdminInstallMode and
     not RegQueryStringValue(HKLM, 'Software\Flit', 'DefaultDownloadDir', Existing);
+end;
+
+function FlitIsRunning(): Boolean;
+begin
+  Result := CheckForMutexes('Local\Flit-SingleInstance');
+end;
+
+procedure RequestFlitShutdown();
+var
+  ResultCode: Integer;
+  Exe: String;
+begin
+  Exe := ExpandConstant('{app}\flit.exe');
+  if FileExists(Exe) then
+  begin
+    try
+      ExecAsOriginalUser(Exe, '--exit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    except
+      Log('Could not request Flit shutdown through --exit.');
+    end;
+  end;
+end;
+
+function WaitForFlitExit(TimeoutMs: Integer): Boolean;
+var
+  I: Integer;
+begin
+  for I := 1 to (TimeoutMs div 100) do
+  begin
+    if not FlitIsRunning() then
+    begin
+      Result := True;
+      Exit;
+    end;
+    Sleep(100);
+  end;
+  Result := not FlitIsRunning();
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  while FlitIsRunning() do
+  begin
+    RequestFlitShutdown();
+    if WaitForFlitExit(8000) then
+      Exit;
+    if MsgBox('Flit is still running.' + #13#10#13#10 +
+              'Right-click the Flit icon in the notification area (tray), choose Exit, then click Retry.' + #13#10#13#10 +
+              'Click Cancel to abort Setup.', mbError, MB_RETRYCANCEL) = IDCANCEL then
+    begin
+      Result := 'Flit is still running. Exit Flit from the tray and run Setup again.';
+      Exit;
+    end;
+  end;
 end;
 
 procedure AddHelperWarning(const Msg: String);
@@ -211,6 +268,18 @@ begin
   Result := Exec('icacls.exe',
     '"' + Dir + '" /grant *S-1-5-32-545:(OI)(CI)M /T /C /Q', '',
     SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    if FlitIsRunning() then
+    begin
+      RequestFlitShutdown();
+      WaitForFlitExit(10000);
+    end;
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

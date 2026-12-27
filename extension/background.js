@@ -103,7 +103,8 @@ async function isAutoCaptureEnabled() {
     return stored.autoCapture !== false;
   } catch (error) {
     console.warn('Flit: could not read settings:', formatErrorMessage(error));
-    return true;
+    // Fail closed: if settings cannot be read, do not silently capture downloads.
+    return false;
   }
 }
 

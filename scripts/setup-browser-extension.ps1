@@ -15,6 +15,7 @@ $ErrorActionPreference = 'Stop'
 
 function Find-FlitFolder {
     $candidates = @()
+    if ($env:ProgramFiles) { $candidates += (Join-Path $env:ProgramFiles 'Flit') }
     if ($env:LOCALAPPDATA) { $candidates += (Join-Path $env:LOCALAPPDATA 'Programs\Flit') }
     $scriptDir = Split-Path -Parent $PSScriptRoot
     $candidates += (Join-Path $scriptDir 'dist\Flit')
@@ -33,8 +34,8 @@ $flitExe = $flit.Exe
 $extDir = (Resolve-Path $flit.Extension).Path
 
 Write-Host "Registering the Flit browser host for the pinned extension ID..."
-& $flitExe --register-browser-host
-if ($LASTEXITCODE -ne 0) { throw "Could not register the browser host (exit code $LASTEXITCODE)." }
+$register = Start-Process -FilePath $flitExe -ArgumentList '--register-browser-host' -Wait -PassThru -WindowStyle Hidden
+if ($register.ExitCode -ne 0) { throw "Could not register the browser host (exit code $($register.ExitCode))." }
 
 $extId = (Get-Content (Join-Path $extDir 'extension-id.txt') -ErrorAction SilentlyContinue | Select-Object -First 1)
 if ($extId) { Write-Host "Pinned extension ID: $($extId.Trim())" }
@@ -44,9 +45,21 @@ try { Set-Clipboard -Value $extDir } catch { }
 Start-Process explorer.exe -ArgumentList "`"$extDir`""
 
 $browsers = @{
-    chrome = @('C:\Program Files\Google\Chrome\Application\chrome.exe', 'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe')
-    brave  = @('C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe', 'C:\Program Files (x86)\BraveSoftware\Brave-Browser\Application\brave.exe')
-    edge   = @('C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe', 'C:\Program Files\Microsoft\Edge\Application\msedge.exe')
+    chrome = @(
+        (Join-Path $env:LOCALAPPDATA 'Google\Chrome\Application\chrome.exe'),
+        'C:\Program Files\Google\Chrome\Application\chrome.exe',
+        'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe'
+    )
+    brave = @(
+        (Join-Path $env:LOCALAPPDATA 'BraveSoftware\Brave-Browser\Application\brave.exe'),
+        'C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe',
+        'C:\Program Files (x86)\BraveSoftware\Brave-Browser\Application\brave.exe'
+    )
+    edge = @(
+        (Join-Path $env:LOCALAPPDATA 'Microsoft\Edge\Application\msedge.exe'),
+        'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe',
+        'C:\Program Files\Microsoft\Edge\Application\msedge.exe'
+    )
 }
 $targets = if ($Browser -eq 'all') { @('chrome', 'brave', 'edge') } else { @($Browser) }
 $launched = 0

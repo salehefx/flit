@@ -106,6 +106,11 @@ pub enum Command {
     },
     PauseDownload(Uuid),
     ResumeDownload(Uuid),
+    SetTorrentFileEnabled {
+        id: Uuid,
+        file_index: usize,
+        enabled: bool,
+    },
     RemoveDownload {
         id: Uuid,
         delete_file: bool,
@@ -197,8 +202,17 @@ pub struct UiDownload {
     pub moving: bool,
     pub seeding: bool,
     pub manual_paused: bool,
+    pub torrent_files_updating: bool,
     pub segments: Vec<SegmentProgress>,
     pub torrent: Option<TorrentSnapshot>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenErrorDialog {
+    pub id: u64,
+    pub is_folder: bool,
+    pub name: String,
+    pub path: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -217,6 +231,7 @@ pub struct UiSnapshot {
     pub exit_requested: bool,
     pub focus_request_id: u64,
     pub torrent_init_error: Option<String>,
+    pub open_error_dialog: Option<OpenErrorDialog>,
 }
 
 impl UiSnapshot {
@@ -327,7 +342,7 @@ pub fn spawn_service(
         shutdown_tx: shutdown_tx.clone(),
     };
     runtime.spawn(async move {
-        let service = AppService::new(
+        let mut service = AppService::new(
             cmd_tx,
             cmd_rx,
             state,
@@ -339,6 +354,7 @@ pub fn spawn_service(
             shutdown_tx,
         )
         .await;
+        service.restore_torrents_on_startup();
         service.run(initial_targets).await;
     });
     Ok(handle)
@@ -426,6 +442,10 @@ struct DownloadRuntime {
     torrent_slot: bool,
     seeding_active: bool,
     seeding_started: Option<Instant>,
+    /// Torrent was paused automatically because the user unchecked every file.
+    paused_for_empty_selection: bool,
+    /// A per-file selection update is currently running for this torrent.
+    file_selection_updating: bool,
     segments: Vec<SegmentProgress>,
     torrent_snapshot: Option<TorrentSnapshot>,
 }
@@ -446,6 +466,14 @@ enum ServiceEvent {
     TorrentPreviewDone {
         token: u64,
         result: Result<TorrentPreview, String>,
+    },
+    TorrentFileSelection {
+        id: Uuid,
+        result: Result<TorrentSnapshot, String>,
+    },
+    TorrentRestored {
+        id: Uuid,
+        result: Result<TorrentAdded, TorrentAddError>,
     },
     FolderMoved {
         id: Uuid,
@@ -486,6 +514,8 @@ struct AppService {
     torrent_stop: Option<tokio::task::JoinHandle<()>>,
     shutdown_tx: watch::Sender<bool>,
     recent_ipc_requests: VecDeque<String>,
+    next_dialog_id: u64,
+    open_error_dialog: Option<OpenErrorDialog>,
 }
 
 impl AppService {
@@ -559,6 +589,8 @@ impl AppService {
             torrent_stop: None,
             shutdown_tx,
             recent_ipc_requests: VecDeque::new(),
+            next_dialog_id: 0,
+            open_error_dialog: None,
         };
 
         // Make sure every known queue has a runtime state entry.
@@ -661,6 +693,7 @@ impl AppService {
                     moving: rt.map(|r| r.folder_move_pending).unwrap_or(false),
                     seeding: rt.map(|r| r.seeding_active).unwrap_or(false),
                     manual_paused: rt.map(|r| r.manual_pause).unwrap_or(false),
+                    torrent_files_updating: rt.map(|r| r.file_selection_updating).unwrap_or(false),
                     segments: rt.map(|r| r.segments.clone()).unwrap_or_default(),
                     torrent: rt.and_then(|r| r.torrent_snapshot.clone()),
                 }
@@ -705,8 +738,25 @@ impl AppService {
             exit_requested: self.exit_requested,
             focus_request_id: self.focus_request_id,
             torrent_init_error: self.torrent_init_error.clone(),
+            open_error_dialog: self.open_error_dialog.clone(),
         };
         *self.snapshot.lock().unwrap() = Arc::new(snapshot);
+    }
+
+    fn show_open_error(&mut self, is_folder: bool, name: &str, path: &Path) {
+        self.next_dialog_id = self.next_dialog_id.wrapping_add(1).max(1);
+        self.open_error_dialog = Some(OpenErrorDialog {
+            id: self.next_dialog_id,
+            is_folder,
+            name: name.to_string(),
+            path: path.to_string_lossy().to_string(),
+        });
+    }
+
+    fn open_existing_path(&mut self, path: &Path) {
+        if let Err(e) = open::that(path) {
+            self.set_notice(format!("Could not open {}: {e}", path.display()), true);
+        }
     }
 
     fn set_notice(&mut self, text: impl Into<String>, is_error: bool) {
@@ -797,6 +847,14 @@ impl AppService {
                 self.finalize_idle_queues();
                 self.publish_snapshot();
             }
+            Command::SetTorrentFileEnabled {
+                id,
+                file_index,
+                enabled,
+            } => {
+                self.set_torrent_file_enabled(id, file_index, enabled);
+                self.publish_snapshot();
+            }
             Command::RemoveDownload { id, delete_file } => {
                 self.remove_download(id, delete_file);
                 self.pump_queues();
@@ -872,6 +930,7 @@ impl AppService {
             Command::DeleteSchedule(id) => {
                 match self.store.delete_schedule(id) {
                     Ok(()) => {
+                        self.stop_queues_for_schedule(id);
                         self.schedule_engine.forget(id);
                         self.reload_schedules();
                         self.set_notice("Schedule cleared.", false);
@@ -905,52 +964,99 @@ impl AppService {
                 self.publish_snapshot();
             }
             Command::OpenFile(id) => {
-                if let Some(rec) = self.records.get(&id) {
-                    let path = rec
-                        .final_path
-                        .clone()
-                        .filter(|p| !p.is_empty())
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| PathBuf::from(&rec.save_dir).join(&rec.filename));
-                    if path.exists() {
-                        if let Err(e) = open::that(&path) {
-                            self.set_notice(
-                                format!("Could not open {}: {e}", path.display()),
-                                true,
-                            );
+                if let Some(rec) = self.records.get(&id).cloned() {
+                    let snapshot = self
+                        .runtime
+                        .get(&id)
+                        .and_then(|rt| rt.torrent_snapshot.clone());
+                    let mut handled = false;
+                    if rec.kind == DownloadKind::Torrent {
+                        if let Some(t) = &snapshot {
+                            let output = if t.output_folder.trim().is_empty() {
+                                PathBuf::from(&rec.save_dir)
+                            } else {
+                                PathBuf::from(&t.output_folder)
+                            };
+                            if t.files.len() == 1 {
+                                let file = output.join(&t.files[0].name);
+                                if file.is_file() {
+                                    self.open_existing_path(&file);
+                                } else {
+                                    self.show_open_error(false, &t.files[0].name, &file);
+                                }
+                                handled = true;
+                            } else if t.files.len() > 1 {
+                                if output.is_dir() {
+                                    self.open_existing_path(&output);
+                                } else {
+                                    self.show_open_error(true, &rec.filename, &output);
+                                }
+                                handled = true;
+                            }
                         }
-                    } else {
-                        self.set_notice(format!("File not found: {}", path.display()), true);
+                    }
+                    if !handled {
+                        let path = rec
+                            .final_path
+                            .clone()
+                            .filter(|p| !p.is_empty())
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| PathBuf::from(&rec.save_dir).join(&rec.filename));
+                        if path.exists() {
+                            self.open_existing_path(&path);
+                        } else if rec.kind == DownloadKind::Torrent {
+                            let folder = PathBuf::from(&rec.save_dir);
+                            if folder.is_dir() {
+                                self.open_existing_path(&folder);
+                            } else {
+                                self.show_open_error(true, &rec.filename, &folder);
+                            }
+                        } else {
+                            self.show_open_error(false, &rec.filename, &path);
+                        }
                     }
                 }
                 self.publish_snapshot();
             }
             Command::OpenFolder(id) => {
                 if let Some(rec) = self.records.get(&id).cloned() {
+                    let snapshot = self
+                        .runtime
+                        .get(&id)
+                        .and_then(|rt| rt.torrent_snapshot.clone());
                     let final_file = rec
                         .final_path
                         .as_ref()
                         .filter(|p| !p.trim().is_empty())
                         .map(PathBuf::from);
-                    let folder = final_file
-                        .as_ref()
-                        .and_then(|p| p.parent().map(Path::to_path_buf))
-                        .unwrap_or_else(|| PathBuf::from(&rec.save_dir));
+                    let folder = if rec.kind == DownloadKind::Torrent {
+                        snapshot
+                            .as_ref()
+                            .map(|t| t.output_folder.trim().to_string())
+                            .filter(|p| !p.is_empty())
+                            .map(PathBuf::from)
+                            .or_else(|| {
+                                final_file
+                                    .as_ref()
+                                    .and_then(|p| p.parent().map(Path::to_path_buf))
+                            })
+                            .unwrap_or_else(|| PathBuf::from(&rec.save_dir))
+                    } else {
+                        final_file
+                            .as_ref()
+                            .and_then(|p| p.parent().map(Path::to_path_buf))
+                            .unwrap_or_else(|| PathBuf::from(&rec.save_dir))
+                    };
                     let revealed = final_file
                         .as_ref()
                         .filter(|p| p.is_file())
                         .map(|p| reveal_in_explorer(p))
                         .unwrap_or(false);
                     if !revealed {
-                        if folder.exists() {
-                            if let Err(e) = open::that(&folder) {
-                                self.set_notice(format!("Could not open folder: {e}"), true);
-                            }
+                        if folder.is_dir() {
+                            self.open_existing_path(&folder);
                         } else {
-                            self.set_notice(
-                                format!("Folder not found: {}", folder.display()),
-                                true,
-                            );
+                            self.show_open_error(true, &rec.filename, &folder);
                         }
                     }
                 }
@@ -1024,6 +1130,12 @@ impl AppService {
                     });
                     self.publish_snapshot();
                 }
+            }
+            ServiceEvent::TorrentFileSelection { id, result } => {
+                self.handle_torrent_file_selection(id, result);
+            }
+            ServiceEvent::TorrentRestored { id, result } => {
+                self.handle_torrent_restored(id, result);
             }
             ServiceEvent::FolderMoved {
                 id,
@@ -1475,6 +1587,14 @@ impl AppService {
                     {
                         return None;
                     }
+                    if rec.kind == DownloadKind::Torrent
+                        && rec
+                            .torrent_selected_files
+                            .as_ref()
+                            .is_some_and(|files| files.is_empty())
+                    {
+                        return None;
+                    }
                     if rt.retry_at.map(|t| t > now).unwrap_or(false) {
                         return None;
                     }
@@ -1560,7 +1680,10 @@ impl AppService {
                 conflict_resolution: rec.conflict_resolution,
             };
             let cancel = CancellationToken::new();
-            let local_limiter = Arc::new(RateLimiter::new(0));
+            let local_limiter = rt
+                .local_limiter
+                .clone()
+                .unwrap_or_else(|| Arc::new(RateLimiter::new(0)));
             rt.active_task = true;
             rt.cancel = Some(cancel.clone());
             rt.local_limiter = Some(local_limiter.clone());
@@ -1619,6 +1742,15 @@ impl AppService {
             .filter(|r| r.id != id)
             .filter_map(|r| r.torrent_info_hash.clone())
             .collect::<Vec<_>>();
+        let existing_snapshot = self
+            .records
+            .get(&id)
+            .and_then(|rec| rec.torrent_info_hash.as_deref())
+            .and_then(|hash| self.torrent.as_ref()?.snapshot(hash).ok());
+        let existing_hash = self
+            .records
+            .get(&id)
+            .and_then(|rec| rec.torrent_info_hash.clone());
         let (url, save_dir, selected, rec_clone, overwrite_confirmed) = {
             let Some(rec) = self.records.get_mut(&id) else {
                 return;
@@ -1650,6 +1782,32 @@ impl AppService {
         let _ = self.store.update_download(&rec_clone);
         let manager = self.torrent.clone();
         let events_tx = self.events_tx.clone();
+        if let (Some(manager), Some(hash), Some(snapshot)) =
+            (manager.clone(), existing_hash, existing_snapshot)
+        {
+            tokio::spawn(async move {
+                if snapshot.paused {
+                    if let Err(e) = manager.resume(&hash).await {
+                        let _ = events_tx.send(ServiceEvent::TorrentAdded {
+                            id,
+                            result: Err(TorrentAddError::Other(e.to_string())),
+                        });
+                        return;
+                    }
+                }
+                let result = match manager.snapshot(&hash) {
+                    Ok(snapshot) => Ok(TorrentAdded {
+                        info_hash: hash,
+                        name: snapshot.name.clone(),
+                        already_managed: true,
+                        snapshot,
+                    }),
+                    Err(e) => Err(TorrentAddError::Other(e.to_string())),
+                };
+                let _ = events_tx.send(ServiceEvent::TorrentAdded { id, result });
+            });
+            return;
+        }
         let upload_limit = if self.settings.seed_after_complete {
             None
         } else {
@@ -2142,7 +2300,10 @@ impl AppService {
             }
         }
         if let Some(rt) = self.runtime.get_mut(&id) {
-            rt.manual_pause = false;
+            // Moving a queued item to a new folder keeps its paused state if the user paused it.
+            if !matches!(rec_snapshot.status, DownloadStatus::Paused) {
+                rt.manual_pause = false;
+            }
             rt.retry_at = None;
         }
         if let Err(e) = self.persist_checked(id) {
@@ -2262,6 +2423,7 @@ impl AppService {
             };
             let rt = self.runtime.entry(id).or_default();
             rt.manual_pause = true;
+            rt.paused_for_empty_selection = false;
             match kind {
                 DownloadKind::Http => {
                     if rec.status == DownloadStatus::Queued {
@@ -2333,6 +2495,7 @@ impl AppService {
             };
             let rt = self.runtime.entry(id).or_default();
             rt.manual_pause = false;
+            rt.paused_for_empty_selection = false;
             rt.retry_at = None;
             rt.retry_count = 0;
             rec.status = DownloadStatus::Queued;
@@ -2728,6 +2891,111 @@ impl AppService {
         self.publish_snapshot();
     }
 
+    fn restore_torrents_on_startup(&mut self) {
+        let Some(manager) = self.torrent.clone() else {
+            return;
+        };
+        let ids: Vec<Uuid> = self
+            .records
+            .values()
+            .filter(|rec| {
+                rec.kind == DownloadKind::Torrent
+                    && rec.status != DownloadStatus::Failed
+                    && rec
+                        .torrent_info_hash
+                        .as_deref()
+                        .is_some_and(|hash| !hash.is_empty())
+            })
+            .map(|rec| rec.id)
+            .collect();
+        for id in ids {
+            let Some(rec) = self.records.get(&id).cloned() else {
+                continue;
+            };
+            let Some(hash) = rec.torrent_info_hash.clone() else {
+                continue;
+            };
+            if manager.snapshot(&hash).is_ok() {
+                continue;
+            }
+            if let Some(rt) = self.runtime.get_mut(&id) {
+                rt.active_task = true;
+                rt.manual_pause = true;
+                rt.torrent_slot = false;
+                rt.speed_bps = 0;
+            }
+            let events_tx = self.events_tx.clone();
+            let manager = manager.clone();
+            let url = rec.url.clone();
+            let save_dir = PathBuf::from(&rec.save_dir);
+            let selected = rec.torrent_selected_files.clone();
+            tokio::spawn(async move {
+                let result = run_torrent_restore_task(manager, url, save_dir, selected).await;
+                let _ = events_tx.send(ServiceEvent::TorrentRestored { id, result });
+            });
+        }
+    }
+
+    fn handle_torrent_restored(&mut self, id: Uuid, result: Result<TorrentAdded, TorrentAddError>) {
+        if let Some(rt) = self.runtime.get_mut(&id) {
+            rt.active_task = false;
+            rt.cancel = None;
+            rt.manual_pause = false;
+        }
+        let record_exists = self.records.contains_key(&id);
+        match result {
+            Ok(added) => {
+                if !record_exists {
+                    if !added.already_managed {
+                        self.spawn_torrent_delete(added.info_hash, false);
+                    }
+                    return;
+                }
+                let empty_selection = !added.snapshot.files.is_empty()
+                    && added
+                        .snapshot
+                        .only_files
+                        .as_ref()
+                        .is_some_and(|files| files.is_empty());
+                let completed = self
+                    .records
+                    .get(&id)
+                    .map(|rec| rec.status == DownloadStatus::Completed)
+                    .unwrap_or(false);
+                if let Some(rt) = self.runtime.get_mut(&id) {
+                    rt.paused_for_empty_selection = empty_selection && !completed;
+                    rt.manual_pause = empty_selection && !completed;
+                }
+                self.apply_torrent_snapshot(id, added.snapshot);
+                if completed {
+                    if let Some(rec) = self.records.get_mut(&id) {
+                        rec.status = DownloadStatus::Completed;
+                    }
+                } else if empty_selection {
+                    if let Some(rec) = self.records.get_mut(&id) {
+                        rec.status = DownloadStatus::Paused;
+                        rec.error = None;
+                        rec.finished_at = None;
+                    }
+                    if let Some(rt) = self.runtime.get_mut(&id) {
+                        rt.manual_pause = true;
+                        rt.torrent_slot = false;
+                        rt.speed_bps = 0;
+                    }
+                }
+                self.persist(id);
+                self.finalize_idle_queues();
+                self.publish_snapshot();
+            }
+            Err(e) => {
+                if record_exists {
+                    tracing::warn!("could not restore torrent {id}: {e:?}");
+                }
+                self.publish_snapshot();
+            }
+        }
+    }
+
     fn monitor_torrents(&mut self) {
         let Some(manager) = self.torrent.clone() else {
             return;
@@ -2807,8 +3075,33 @@ impl AppService {
             if let Some(name) = snapshot.name.clone().filter(|n| !n.is_empty()) {
                 rec.filename = name;
             }
-
-            if rec.status == DownloadStatus::Completed {
+            let output_root = if snapshot.output_folder.trim().is_empty() {
+                PathBuf::from(&rec.save_dir)
+            } else {
+                PathBuf::from(&snapshot.output_folder)
+            };
+            if snapshot.files.len() == 1 {
+                let path = output_root.join(&snapshot.files[0].name);
+                rec.final_path = Some(path.to_string_lossy().to_string());
+            } else if snapshot.files.len() > 1 {
+                rec.final_path = None;
+            }
+            let no_files_selected = !snapshot.files.is_empty()
+                && snapshot
+                    .only_files
+                    .as_ref()
+                    .is_some_and(|files| files.is_empty());
+            if no_files_selected && rec.status != DownloadStatus::Completed {
+                rec.status = DownloadStatus::Paused;
+                rec.error = None;
+                rec.finished_at = None;
+                rt.torrent_slot = false;
+                rt.seeding_active = false;
+                rt.seeding_started = None;
+                rt.manual_pause = true;
+                rt.speed_bps = 0;
+                state_changed = true;
+            } else if rec.status == DownloadStatus::Completed {
                 if rt.seeding_active {
                     rec.downloaded = snapshot.progress_bytes;
                     let time_hit = time_limit_minutes > 0
@@ -2921,6 +3214,169 @@ impl AppService {
         let _ = state_changed;
     }
 
+    fn set_torrent_file_enabled(&mut self, id: Uuid, file_index: usize, enabled: bool) {
+        let Some(rec) = self.records.get(&id) else {
+            return;
+        };
+        let Some(hash) = rec.torrent_info_hash.clone() else {
+            self.set_notice(
+                "Wait for the torrent metadata before changing its files.",
+                true,
+            );
+            return;
+        };
+        let Some(manager) = self.torrent.clone() else {
+            self.set_notice("Torrent engine unavailable.", true);
+            return;
+        };
+        if let Some(rt) = self.runtime.get_mut(&id) {
+            if rt.file_selection_updating {
+                return;
+            }
+            rt.file_selection_updating = true;
+        }
+        let events_tx = self.events_tx.clone();
+        tokio::spawn(async move {
+            let result = manager
+                .set_file_enabled(&hash, file_index, enabled)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = events_tx.send(ServiceEvent::TorrentFileSelection { id, result });
+        });
+    }
+
+    fn handle_torrent_file_selection(&mut self, id: Uuid, result: Result<TorrentSnapshot, String>) {
+        if let Some(rt) = self.runtime.get_mut(&id) {
+            rt.file_selection_updating = false;
+        }
+        let record_exists = self.records.contains_key(&id);
+        if !record_exists {
+            return;
+        }
+        let snapshot = match result {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                self.set_notice(format!("Could not update torrent files: {e}"), true);
+                self.publish_snapshot();
+                return;
+            }
+        };
+        let file_count = snapshot.files.len();
+        let normalized = match &snapshot.only_files {
+            None => None,
+            Some(list) if file_count > 0 && list.len() == file_count => None,
+            Some(list) => Some(list.clone()),
+        };
+        if let Some(rec) = self.records.get_mut(&id) {
+            rec.torrent_selected_files = normalized;
+        }
+        let selected_count = match &snapshot.only_files {
+            None => file_count,
+            Some(list) => list.len(),
+        };
+        let empty = file_count > 0 && selected_count == 0;
+        let was_active = self
+            .records
+            .get(&id)
+            .map(|rec| {
+                matches!(
+                    rec.status,
+                    DownloadStatus::Downloading | DownloadStatus::Probing | DownloadStatus::Queued
+                )
+            })
+            .unwrap_or(false);
+        let was_completed = self
+            .records
+            .get(&id)
+            .map(|rec| rec.status == DownloadStatus::Completed)
+            .unwrap_or(false);
+        let completed_needs_restart =
+            was_completed && !snapshot.finished && !empty && file_count > 0;
+        if completed_needs_restart {
+            if let Some(rec) = self.records.get_mut(&id) {
+                rec.status = DownloadStatus::Paused;
+                rec.finished_at = None;
+                rec.error = None;
+            }
+            if let Some(rt) = self.runtime.get_mut(&id) {
+                rt.seeding_active = false;
+                rt.seeding_started = None;
+                rt.torrent_slot = false;
+                rt.manual_pause = false;
+            }
+        }
+        let was_auto_paused = self
+            .runtime
+            .get(&id)
+            .map(|rt| rt.paused_for_empty_selection)
+            .unwrap_or(false);
+        self.apply_torrent_snapshot(id, snapshot);
+        if empty {
+            if was_active {
+                if let Some(rt) = self.runtime.get_mut(&id) {
+                    rt.paused_for_empty_selection = true;
+                    rt.manual_pause = true;
+                    rt.torrent_slot = false;
+                    rt.speed_bps = 0;
+                }
+                if let Some(rec) = self.records.get_mut(&id) {
+                    rec.status = DownloadStatus::Paused;
+                    rec.finished_at = None;
+                    rec.error = None;
+                }
+                if let Some(hash) = self
+                    .records
+                    .get(&id)
+                    .and_then(|rec| rec.torrent_info_hash.clone())
+                {
+                    self.spawn_torrent_pause(hash);
+                }
+                self.persist(id);
+            }
+        } else if completed_needs_restart || was_auto_paused {
+            let can_resume = self
+                .runtime
+                .get(&id)
+                .map(|rt| !rt.folder_move_pending)
+                .unwrap_or(true)
+                && self
+                    .records
+                    .get(&id)
+                    .map(|rec| rec.status != DownloadStatus::Completed)
+                    .unwrap_or(false);
+            if can_resume {
+                let queue_id = self.records.get(&id).map(|rec| rec.queue_id);
+                let queue_running = queue_id
+                    .and_then(|qid| self.queue_running.get(&qid).copied())
+                    .unwrap_or(false);
+                if was_auto_paused {
+                    if let Some(rt) = self.runtime.get_mut(&id) {
+                        rt.paused_for_empty_selection = false;
+                    }
+                }
+                if queue_running {
+                    self.resume_download(id);
+                } else {
+                    if let Some(rt) = self.runtime.get_mut(&id) {
+                        rt.manual_pause = false;
+                        rt.torrent_slot = false;
+                        rt.speed_bps = 0;
+                    }
+                    if let Some(rec) = self.records.get_mut(&id) {
+                        rec.status = DownloadStatus::Paused;
+                        rec.error = None;
+                        rec.finished_at = None;
+                    }
+                    self.persist(id);
+                }
+            }
+        }
+        self.pump_queues();
+        self.finalize_idle_queues();
+        self.persist(id);
+        self.publish_snapshot();
+    }
+
     fn spawn_torrent_pause(&self, hash: String) {
         let Some(manager) = self.torrent.clone() else {
             return;
@@ -2965,6 +3421,14 @@ impl AppService {
             .iter()
             .filter_map(|(id, rec)| {
                 if rec.queue_id == queue_id && rec.status == DownloadStatus::Paused {
+                    if rec.kind == DownloadKind::Torrent
+                        && rec
+                            .torrent_selected_files
+                            .as_ref()
+                            .is_some_and(|files| files.is_empty())
+                    {
+                        return None;
+                    }
                     let manual = self
                         .runtime
                         .get(id)
@@ -3069,6 +3533,7 @@ impl AppService {
                         .unwrap_or(false);
                     if let Some(rt) = self.runtime.get_mut(&id) {
                         rt.manual_pause = false;
+                        rt.paused_for_empty_selection = false;
                         rt.torrent_slot = false;
                         rt.retry_at = None;
                         rt.speed_bps = 0;
@@ -3263,6 +3728,7 @@ impl AppService {
                 updated.id = existing_id;
                 match self.store.update_schedule(&updated) {
                     Ok(()) => {
+                        self.stop_queues_for_schedule(existing_id);
                         self.schedule_engine.forget(existing_id);
                         self.reload_schedules();
                         self.set_notice(
@@ -3284,6 +3750,20 @@ impl AppService {
                 }
                 Err(e) => self.set_notice(format!("Could not save schedule: {e}"), true),
             },
+        }
+    }
+
+    fn stop_queues_for_schedule(&mut self, schedule_id: i64) {
+        let queue_ids: Vec<i64> = self
+            .scheduled_run_queues
+            .iter()
+            .filter_map(|(queue_id, mapped)| (*mapped == schedule_id).then_some(*queue_id))
+            .collect();
+        for queue_id in queue_ids {
+            self.scheduled_run_queues.remove(&queue_id);
+            if self.queue_running.get(&queue_id).copied().unwrap_or(false) {
+                self.stop_queue_internal(queue_id);
+            }
         }
     }
 
@@ -3381,15 +3861,23 @@ impl AppService {
                 rec.error = None;
             }
         }
+        let empty_selection = rec_snapshot.kind == DownloadKind::Torrent
+            && rec_snapshot
+                .torrent_selected_files
+                .as_ref()
+                .is_some_and(|files| files.is_empty());
         if !rt_active {
             if let Some(rt) = self.runtime.get_mut(&id) {
-                rt.manual_pause = false;
+                rt.paused_for_empty_selection = false;
+                rt.manual_pause = empty_selection;
                 rt.retry_at = None;
             }
-            if let Some(rec) = self.records.get_mut(&id) {
-                if rec.status == DownloadStatus::Paused {
-                    rec.status = DownloadStatus::Queued;
-                    rec.finished_at = None;
+            if !empty_selection {
+                if let Some(rec) = self.records.get_mut(&id) {
+                    if rec.status == DownloadStatus::Paused {
+                        rec.status = DownloadStatus::Queued;
+                        rec.finished_at = None;
+                    }
                 }
             }
         }
@@ -3696,6 +4184,7 @@ fn segments_progress(checkpoint: &CheckpointData) -> Vec<SegmentProgress> {
         .collect()
 }
 
+#[derive(Debug)]
 enum TorrentAddError {
     Conflict(Vec<PathBuf>),
     Other(String),
@@ -3705,6 +4194,47 @@ impl From<String> for TorrentAddError {
     fn from(value: String) -> Self {
         Self::Other(value)
     }
+}
+
+async fn torrent_input_from_url(url: &str) -> Result<TorrentInput, TorrentAddError> {
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("magnet:")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || (url.len() == 40 && url.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        Ok(TorrentInput::Url(url.to_string()))
+    } else {
+        let path = PathBuf::from(url);
+        match tokio::fs::read(&path).await {
+            Ok(bytes) => Ok(TorrentInput::Bytes(bytes)),
+            Err(e) => Err(TorrentAddError::Other(format!(
+                "Could not read torrent file {}: {e}",
+                path.display()
+            ))),
+        }
+    }
+}
+
+async fn run_torrent_restore_task(
+    manager: Arc<TorrentManager>,
+    url: String,
+    save_dir: PathBuf,
+    selected: Option<Vec<usize>>,
+) -> Result<TorrentAdded, TorrentAddError> {
+    let input = torrent_input_from_url(&url).await?;
+    manager
+        .add(
+            &input,
+            &save_dir,
+            selected,
+            true,
+            None,
+            true,
+            Duration::from_secs(120),
+        )
+        .await
+        .map_err(|e| TorrentAddError::Other(e.to_string()))
 }
 
 async fn run_torrent_add_task(
@@ -3721,25 +4251,7 @@ async fn run_torrent_add_task(
             "Torrent engine is not available.".to_string(),
         ));
     };
-    let lower = url.to_ascii_lowercase();
-    let input = if lower.starts_with("magnet:")
-        || lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || (url.len() == 40 && url.chars().all(|c| c.is_ascii_hexdigit()))
-    {
-        TorrentInput::Url(url)
-    } else {
-        let path = PathBuf::from(&url);
-        match tokio::fs::read(&path).await {
-            Ok(bytes) => TorrentInput::Bytes(bytes),
-            Err(e) => {
-                return Err(TorrentAddError::Other(format!(
-                    "Could not read torrent file {}: {e}",
-                    path.display()
-                )))
-            }
-        }
-    };
+    let input = torrent_input_from_url(&url).await?;
     if !overwrite {
         let preview = manager
             .preview(&input, &save_dir, Duration::from_secs(90))

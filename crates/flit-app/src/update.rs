@@ -280,13 +280,29 @@ impl UpdateState {
         let Some(installer) = self.downloaded_installer.clone() else {
             return Err("Download the update before installing.".to_string());
         };
-        if info
+        let Some(expected_hash) = info
             .installer
             .as_ref()
-            .and_then(|a| a.sha256.as_ref())
-            .is_none()
-        {
+            .and_then(|asset| asset.sha256.clone())
+        else {
             return Err("This release does not publish a verified installer checksum.".to_string());
+        };
+        let Some(expected_name) = info.installer.as_ref().map(|asset| asset.name.as_str()) else {
+            return Err("This release does not include an installer asset.".to_string());
+        };
+        let normalized_installer = std::fs::canonicalize(&installer)
+            .map_err(|e| format!("Could not inspect the downloaded installer: {e}"))?;
+        let normalized_updates = std::fs::canonicalize(updates_dir())
+            .map_err(|e| format!("Could not inspect the updates folder: {e}"))?;
+        if normalized_installer
+            .file_name()
+            .and_then(|name| name.to_str())
+            != Some(expected_name)
+            || normalized_installer.parent() != Some(normalized_updates.as_path())
+        {
+            return Err(
+                "The downloaded installer path is not the expected update file.".to_string(),
+            );
         }
         if self.scope == InstallScope::Portable {
             return Err(
@@ -306,10 +322,11 @@ impl UpdateState {
             .map_err(|e| format!("Could not prepare the update helper: {e}"))?;
         let args = [
             "--apply-update".to_string(),
-            installer.to_string_lossy().to_string(),
+            normalized_installer.to_string_lossy().to_string(),
             std::process::id().to_string(),
             self.scope.as_str().to_string(),
             exe.to_string_lossy().to_string(),
+            expected_hash,
         ];
         if let Err(e) = spawn_detached(&helper, &args) {
             let _ = std::fs::remove_file(&helper);
@@ -499,6 +516,10 @@ async fn download_installer(
             response.status().as_u16()
         ));
     }
+    const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
+    if expected_size > MAX_INSTALLER_BYTES {
+        return fail("Update installer is larger than the allowed limit.".to_string());
+    }
     let total = (expected_size > 0).then_some(expected_size);
     let mut file = tokio::fs::File::create(part)
         .await
@@ -524,6 +545,10 @@ async fn download_installer(
         }
         hasher.update(&chunk);
         downloaded += chunk.len() as u64;
+        if downloaded > MAX_INSTALLER_BYTES || (expected_size > 0 && downloaded > expected_size) {
+            drop(file);
+            return fail("Update download exceeded its expected size.".to_string());
+        }
         let _ = tx.send(UpdateEvent::DownloadProgress { downloaded, total });
     }
     if let Err(e) = file.flush().await {
@@ -588,8 +613,26 @@ pub fn run_apply_update(args: &[String]) -> i32 {
     }
 }
 
+fn file_sha256(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("could not open installer: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|e| format!("could not read installer: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
 fn apply_update(args: &[String]) -> Result<(), String> {
-    let [installer, parent_pid, scope, restart_exe] = args else {
+    let [installer, parent_pid, scope, restart_exe, expected_hash] = args else {
         return Err("invalid updater arguments".to_string());
     };
     let parent_pid: u32 = parent_pid
@@ -603,6 +646,27 @@ fn apply_update(args: &[String]) -> Result<(), String> {
     }
     if !installer.is_file() {
         return Err(format!("installer not found: {}", installer.display()));
+    }
+    let canonical_installer = std::fs::canonicalize(&installer)
+        .map_err(|e| format!("could not inspect installer: {e}"))?;
+    let canonical_updates = std::fs::canonicalize(updates_dir())
+        .map_err(|e| format!("could not inspect updates folder: {e}"))?;
+    let valid_name = canonical_installer
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("Flit-Setup-") && name.ends_with(".exe"));
+    if !valid_name || canonical_installer.parent() != Some(canonical_updates.as_path()) {
+        return Err("refusing to run an installer outside Flit's verified update folder".into());
+    }
+    if file_sha256(&canonical_installer)? != expected_hash.to_ascii_lowercase() {
+        return Err("installer checksum verification failed before installation".to_string());
+    }
+    let valid_restart = std::fs::canonicalize(&restart_exe)
+        .ok()
+        .and_then(|path| path.file_name().map(|name| name.to_os_string()))
+        .is_some_and(|name| name.eq_ignore_ascii_case("flit.exe"));
+    if !valid_restart {
+        return Err("invalid Flit restart path".to_string());
     }
     if !flit_platform::wait_for_process_exit(parent_pid, Duration::from_secs(60)) {
         return Err("Flit did not exit before the update timeout".to_string());

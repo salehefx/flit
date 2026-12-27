@@ -6,7 +6,7 @@
 ; build-installer.ps1 passes /DMyAppVersion=<workspace version> from Cargo.toml.
 ; The fallback keeps manual ISCC compiles working.
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.4"
+  #define MyAppVersion "0.1.5"
 #endif
 #define MyAppPublisher "Flit"
 #define MyAppExeName "flit.exe"
@@ -153,6 +153,11 @@ begin
     RequestFlitShutdown();
     if WaitForFlitExit(8000) then
       Exit;
+    if WizardSilent then
+    begin
+      Result := 'Flit is still running. Exit Flit from the tray before running a silent install.';
+      Exit;
+    end;
     if MsgBox('Flit is still running.' + #13#10#13#10 +
               'Right-click the Flit icon in the notification area (tray), choose Exit, then click Retry.' + #13#10#13#10 +
               'Click Cancel to abort Setup.', mbError, MB_RETRYCANCEL) = IDCANCEL then
@@ -263,10 +268,11 @@ begin
   Folders[7] := 'Torrents';
   for I := 0 to 7 do
     ForceDirectories(AddBackslash(Dir) + Folders[I]);
-  // Grant Builtin\Users modify rights (SID form works on localized Windows too) so every
-  // account can save into the shared root, including a custom folder under C:\.
+  // Grant Builtin\Users modify rights (SID form works on localized Windows too) on this root
+  // only. Do not use /T: recursively changing ACLs on a user-selected parent tree would grant
+  // broad write access to unrelated existing files.
   Result := Exec('icacls.exe',
-    '"' + Dir + '" /grant *S-1-5-32-545:(OI)(CI)M /T /C /Q', '',
+    '"' + Dir + '" /grant *S-1-5-32-545:(OI)(CI)M /Q', '',
     SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
 end;
 
@@ -277,7 +283,13 @@ begin
     if FlitIsRunning() then
     begin
       RequestFlitShutdown();
-      WaitForFlitExit(10000);
+      if not WaitForFlitExit(10000) and FlitIsRunning() then
+      begin
+        if not WizardSilent then
+          MsgBox('Flit is still running. Exit Flit from the tray and run the uninstaller again.',
+                 mbError, MB_OK);
+        Abort;
+      end;
     end;
   end;
 end;

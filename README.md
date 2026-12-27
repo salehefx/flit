@@ -63,8 +63,8 @@ automatically).
 # Portable folder under dist\Flit
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
 
-# Portable folder + installer under dist\installer\Flit-Setup-0.1.4.exe
-# Also creates dist\Flit-0.1.4-portable.zip and dist\SHA256SUMS.txt
+# Portable folder + installer under dist\installer\Flit-Setup-0.1.5.exe
+# Also creates dist\Flit-0.1.5-portable.zip and dist\SHA256SUMS.txt
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 ```
 
@@ -79,12 +79,12 @@ icon, tray icon, installer and browser extension icons.
 
 ### Download
 
-Download the latest **Flit-Setup-0.1.4.exe** installer or portable zip from the
+Download the latest **Flit-Setup-0.1.5.exe** installer or portable zip from the
 [GitHub Releases page](https://github.com/salehefx/flit/releases/latest).
 
 ### Installer (recommended)
 
-Run `Flit-Setup-0.1.4.exe` (built locally at `dist\installer\Flit-Setup-0.1.4.exe`). It offers both modes:
+Run `Flit-Setup-0.1.5.exe` (built locally at `dist\installer\Flit-Setup-0.1.5.exe`). It offers both modes:
 
 - **Install for all users** — UAC prompt, installs to `C:\Program Files\Flit`, shortcuts and uninstaller are per-machine. Install/repair/update/uninstall require administrator approval.
 - **Install for me only** — no UAC prompt, installs to `%LOCALAPPDATA%\Programs\Flit`, shortcuts and uninstaller are per-user.
@@ -140,15 +140,20 @@ startup entry for the user running the installer (`HKCU\...\Run`).
   Settings), browser host registry keys and the native host manifest; your
   download database/config/logs under `%LOCALAPPDATA%\Flit` are kept.
 
-### Settings layout
+### Settings and dialogs
 
-Settings uses a left navigation list (**Downloads**, **Category folders**, **Appearance & startup**,
-**Torrents**, **Browser integration**, **Updates**) with the selected section shown on the right
-and **Save settings** / **Close** always visible at the bottom.
+Settings uses a left navigation list (**Downloads**, **Torrents**, **Appearance & startup**,
+**Browser integration**, **Updates**) with the selected section shown on the right and
+**Save settings** / **Close** always visible at the bottom. **Downloads** combines the download
+location, category-folder editor (sorting rules), connections per download, and global speed
+limit in separate cards. The Torrents tab notes that torrents default to the Torrents folder
+rather than category sorting. Dialogs and windows clamp their sizes to the current Flit viewport;
+the larger forms (Add Links, Add Torrent, Download details, Scheduler, Settings, and updates)
+scroll internally while compact confirmations use wrapped text and bounded widths.
 
 ### Portable folder
 
-Extract `Flit-0.1.4-portable.zip` (or run the locally built `dist\Flit\flit.exe`) directly without
+Extract `Flit-0.1.5-portable.zip` (or run the locally built `dist\Flit\flit.exe`) directly without
 installing. `flit.exe` and `flit-host.exe` must stay together, and the portable folder still keeps
 its database/config/logs in `%LOCALAPPDATA%\Flit`. For browser integration from a portable copy,
 run `flit.exe --register-browser-host` once. Portable copies show in-app update notifications but
@@ -227,14 +232,25 @@ do not install updates automatically; use the release page to download the new p
 - Table: name, folder button, size, progress, speed, time left, status, queue, and added date/time
   (local time; full timestamp on hover).
 - Click the folder icon next to a download to open its folder; completed files are opened in
-  Explorer with the file selected. Double-click a completed row to open it; double-click a running
-  row for details. Right-click anywhere on a row for Details, Open file/folder, Pause/Resume, Copy
-  source URL, Remove, or Delete with file.
-- Details show HTTP connection/segment progress and torrent state (ratio, uploaded bytes,
-  selected files), added/started/finished timestamps, a per-download speed limit in KB/s
-  (0 = unlimited), and **Change folder…** for queued/paused downloads (paused HTTP downloads move
-  their part file too). Completed files and torrents that have already started cannot be moved
-  from Flit yet.
+  Explorer with the file selected. Double-click a completed row to open it (single-file torrents
+  open the file; multi-file torrents open their output folder); double-click a running row for
+  details. Right-click anywhere on a row for Details, Open file/folder, Pause/Resume, Copy source
+  URL, Remove, or Delete with file.
+- If a completed file or its folder was moved, renamed, or deleted outside Flit, opening it shows
+  a **File no longer exists** / **Folder no longer exists** dialog with the saved path instead of
+  a transient error; Flit does not search for or relink moved files.
+- Details show HTTP connection/segment progress and torrent state (ratio, uploaded bytes),
+  added/started/finished timestamps, a per-download speed limit in KB/s (0 = unlimited), and
+  **Change folder…** for queued/paused downloads (paused HTTP downloads move their part file
+  too). Completed files and torrents that have already started cannot be moved from Flit yet.
+- Details for a torrent list every file with a **Download** checkbox, size, per-file progress,
+  and status (`Downloading` / `Paused` / `Checking` / `Completed` / `Skipped`). Unchecking skips
+  the file without deleting downloaded data; checking it resumes it. Selection is saved with the
+  download. If every file is unchecked on an active torrent, it pauses with **No files selected**
+  and resumes automatically when any file is checked again; a manually paused torrent stays paused
+  until resumed. Completed files remain checkable for selection but are never deleted by the
+  toggle. BitTorrent pieces can span adjacent files, so a skipped file may still receive boundary
+  bytes needed by an active neighbor.
 - Closing the window hides to the tray while Flit keeps running. Choose **Exit** from the tray
   (or use the window close only when close-to-tray is disabled) to actually quit. The tray menu
   has Open Flit, Pause all, Resume all, and Exit.
@@ -298,6 +314,9 @@ downloads into category folders by file type. Default categories and folders:
 - Duplicate torrents are detected by info hash; adding one that is already in the list fails the
   duplicate row with a clear message instead of creating two copies. Removing a duplicate that is
   still being added never deletes the already-managed torrent or its files.
+- Per-file selection can be changed after starting from **Download details → Torrent files**:
+  check a skipped file to resume it or uncheck an active file to skip it. Those file-selection
+  changes are persisted with the torrent record.
 - Runtime per-torrent rate limits are not exposed in the UI yet; global HTTP download limits and
   per-HTTP-download limits are supported.
 

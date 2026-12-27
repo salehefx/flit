@@ -78,6 +78,9 @@ pub struct TorrentSnapshot {
     pub file_progress: Vec<u64>,
     pub only_files: Option<Vec<usize>>,
     pub output_folder: String,
+    /// Full metadata file list once metadata is available.
+    #[serde(default)]
+    pub files: Vec<TorrentFile>,
 }
 
 impl TorrentSnapshot {
@@ -319,6 +322,38 @@ impl TorrentManager {
             .map_err(|e| TorrentError::Engine(format!("{e:#}")))
     }
 
+    /// Toggle one file in the download selection and return the refreshed snapshot.
+    pub async fn set_file_enabled(
+        &self,
+        info_hash: &str,
+        file_index: usize,
+        enabled: bool,
+    ) -> Result<TorrentSnapshot, TorrentError> {
+        let handle = self.handle(info_hash)?;
+        let file_count = handle
+            .with_metadata(|meta| meta.info.iter_file_details().count())
+            .map_err(|e| TorrentError::Engine(format!("metadata unavailable: {e:#}")))?;
+        if file_index >= file_count {
+            return Err(TorrentError::InvalidInput(format!(
+                "file index {file_index} is out of range for {file_count} files"
+            )));
+        }
+        let mut selected: std::collections::HashSet<usize> = match handle.only_files() {
+            Some(list) => list.into_iter().collect(),
+            None => (0..file_count).collect(),
+        };
+        if enabled {
+            selected.insert(file_index);
+        } else {
+            selected.remove(&file_index);
+        }
+        self.session
+            .update_only_files(&handle, &selected)
+            .await
+            .map_err(|e| TorrentError::Engine(format!("{e:#}")))?;
+        Ok(snapshot_from_handle(&handle))
+    }
+
     pub async fn delete(&self, info_hash: &str, delete_files: bool) -> Result<(), TorrentError> {
         let id = TorrentIdOrHash::parse(info_hash)
             .map_err(|_| TorrentError::InvalidInput(format!("invalid info hash: {info_hash}")))?;
@@ -399,6 +434,19 @@ fn snapshot_from_handle(handle: &Arc<ManagedTorrent>) -> TorrentSnapshot {
         Some(live) => (live.download_speed.as_bytes(), live.upload_speed.as_bytes()),
         None => (0, 0),
     };
+    let files = handle
+        .with_metadata(|meta| {
+            meta.info
+                .iter_file_details()
+                .enumerate()
+                .map(|(index, details)| TorrentFile {
+                    index,
+                    name: details.filename.to_string(),
+                    length: details.len,
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     TorrentSnapshot {
         info_hash: handle.info_hash().as_string(),
         name: handle.name(),
@@ -414,6 +462,7 @@ fn snapshot_from_handle(handle: &Arc<ManagedTorrent>) -> TorrentSnapshot {
         file_progress: stats.file_progress,
         only_files: handle.only_files(),
         output_folder: handle.output_folder().to_string_lossy().to_string(),
+        files,
     }
 }
 

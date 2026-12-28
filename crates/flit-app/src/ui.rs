@@ -4291,23 +4291,6 @@ impl FlitApp {
                                                                 settings_switch(ui, &mut state.form.auto_organize);
                                                             },
                                                         );
-                                                        settings_row(
-                                                            ui,
-                                                            "Torrent default folder",
-                                                            "Torrents are not category-sorted.",
-                                                            |ui| {
-                                                                let path = if state.form.default_torrent_dir.trim().is_empty() {
-                                                                    format!("{}\\Torrents", state.form.default_save_dir.trim().trim_end_matches(['\\', '/']))
-                                                                } else {
-                                                                    state.form.default_torrent_dir.trim().to_string()
-                                                                };
-                                                                let resp = ui.add(egui::Label::new(RichText::new(&path).monospace().size(12.0)).truncate());
-                                                                resp.on_hover_text(&path);
-                                                                if ui.small_button("Change…").clicked() {
-                                                                    state.tab = SettingsTab::Torrents;
-                                                                }
-                                                            },
-                                                        );
                                                     },
                                                 );
                                                 ui.add_space(10.0);

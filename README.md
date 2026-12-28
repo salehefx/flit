@@ -63,8 +63,8 @@ automatically).
 # Portable folder under dist\Flit
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
 
-# Portable folder + installer under dist\installer\Flit-Setup-0.1.5.exe
-# Also creates dist\Flit-0.1.5-portable.zip and dist\SHA256SUMS.txt
+# Portable folder + installer under dist\installer\Flit-Setup-0.1.6.exe
+# Also creates dist\Flit-0.1.6-portable.zip and dist\SHA256SUMS.txt
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 ```
 
@@ -79,12 +79,12 @@ icon, tray icon, installer and browser extension icons.
 
 ### Download
 
-Download the latest **Flit-Setup-0.1.5.exe** installer or portable zip from the
+Download the latest **Flit-Setup-0.1.6.exe** installer or portable zip from the
 [GitHub Releases page](https://github.com/salehefx/flit/releases/latest).
 
 ### Installer (recommended)
 
-Run `Flit-Setup-0.1.5.exe` (built locally at `dist\installer\Flit-Setup-0.1.5.exe`). It offers both modes:
+Run `Flit-Setup-0.1.6.exe` (built locally at `dist\installer\Flit-Setup-0.1.6.exe`). It offers both modes:
 
 - **Install for all users** — UAC prompt, installs to `C:\Program Files\Flit`, shortcuts and uninstaller are per-machine. Install/repair/update/uninstall require administrator approval.
 - **Install for me only** — no UAC prompt, installs to `%LOCALAPPDATA%\Programs\Flit`, shortcuts and uninstaller are per-user.
@@ -154,7 +154,7 @@ wrapped text and bounded widths.
 
 ### Portable folder
 
-Extract `Flit-0.1.5-portable.zip` (or run the locally built `dist\Flit\flit.exe`) directly without
+Extract `Flit-0.1.6-portable.zip` (or run the locally built `dist\Flit\flit.exe`) directly without
 installing. `flit.exe` and `flit-host.exe` must stay together, and the portable folder still keeps
 its database/config/logs in `%LOCALAPPDATA%\Flit`. For browser integration from a portable copy,
 run `flit.exe --register-browser-host` once. Portable copies show in-app update notifications but

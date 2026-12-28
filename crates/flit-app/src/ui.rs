@@ -84,7 +84,7 @@ struct TrayState {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DestinationMode {
-    /// Automatic: HTTP files go to category folders, torrents to `<root>\Torrents`.
+    /// Automatic: HTTP files go to category folders, torrents to the resolved torrent folder.
     Auto,
     /// Specific folder for all selected items.
     Specific,
@@ -282,7 +282,7 @@ impl SchedulerState {
 enum SettingsTab {
     Downloads,
     Torrents,
-    Appearance,
+    General,
     Browser,
     Updates,
 }
@@ -291,7 +291,7 @@ impl SettingsTab {
     const ALL: [SettingsTab; 5] = [
         SettingsTab::Downloads,
         SettingsTab::Torrents,
-        SettingsTab::Appearance,
+        SettingsTab::General,
         SettingsTab::Browser,
         SettingsTab::Updates,
     ];
@@ -300,49 +300,140 @@ impl SettingsTab {
         match self {
             SettingsTab::Downloads => "Downloads",
             SettingsTab::Torrents => "Torrents",
-            SettingsTab::Appearance => "Appearance & startup",
+            SettingsTab::General => "General",
             SettingsTab::Browser => "Browser integration",
-            SettingsTab::Updates => "Updates",
+            SettingsTab::Updates => "Updates & About",
         }
     }
 
     fn description(self) -> &'static str {
         match self {
             SettingsTab::Downloads => {
-                "Download folder, category sorting, connection defaults, and speed limits."
+                "Download folder, category sorting, connections, and speed limits."
             }
-            SettingsTab::Torrents => {
-                "Seeding behavior after a torrent completes. Torrents default to the Torrents folder and are not sorted by category."
-            }
-            SettingsTab::Appearance => "Theme, tray behavior, and Windows startup options.",
+            SettingsTab::Torrents => "Seeding, peer discovery, and the default torrent folder.",
+            SettingsTab::General => "Theme, tray behavior, and Windows startup options.",
             SettingsTab::Browser => "Connect the Flit browser extension to the local native host.",
             SettingsTab::Updates => {
-                "Check GitHub Releases for newer Flit versions and install updates."
+                "Check GitHub Releases for newer Flit versions and locate Flit data files."
             }
         }
+    }
+
+    fn keywords(self) -> &'static str {
+        match self {
+            SettingsTab::Downloads => {
+                "folder destination root category categories extensions sort organize connections speed limit bandwidth throttle"
+            }
+            SettingsTab::Torrents => "torrent seed seeding ratio dht network peer magnet",
+            SettingsTab::General => "theme appearance tray startup minimized window dark light",
+            SettingsTab::Browser => "extension chrome brave chromium edge capture host register",
+            SettingsTab::Updates => "update version about storage config database logs data",
+        }
+    }
+
+    fn matches_search(self, query: &str) -> bool {
+        let query = query.trim().to_ascii_lowercase();
+        query.is_empty()
+            || self.label().to_ascii_lowercase().contains(&query)
+            || self.description().to_ascii_lowercase().contains(&query)
+            || self.keywords().contains(&query)
+    }
+
+    fn search_match(query: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|tab| tab.matches_search(query))
     }
 }
 
 struct SettingsState {
     open: bool,
     tab: SettingsTab,
+    search: String,
     form: Settings,
+    saved_form: Settings,
     /// Editable comma-separated extension lists, parallel with `form.categories`.
     ext_texts: Vec<String>,
+    saved_ext_texts: Vec<String>,
     global_limit_kbps: String,
+    saved_global_limit_kbps: String,
+    limit_unlimited: bool,
+    saved_limit_unlimited: bool,
     error: Option<String>,
+    error_category: Option<usize>,
+    confirm_close: bool,
+    pending_save: bool,
+    last_save_ack: u64,
 }
 
 impl SettingsState {
     fn new() -> Self {
+        let form = Settings::default();
+        let ext_texts = form
+            .categories
+            .iter()
+            .map(|category| category.extensions.join(", "))
+            .collect::<Vec<_>>();
         Self {
             open: false,
             tab: SettingsTab::Downloads,
-            form: Settings::default(),
-            ext_texts: Vec::new(),
+            search: String::new(),
+            saved_form: form.clone(),
+            form,
+            saved_ext_texts: ext_texts.clone(),
+            ext_texts,
             global_limit_kbps: "0".to_string(),
+            saved_global_limit_kbps: "0".to_string(),
+            limit_unlimited: true,
+            saved_limit_unlimited: true,
             error: None,
+            error_category: None,
+            confirm_close: false,
+            pending_save: false,
+            last_save_ack: 0,
         }
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.form != self.saved_form
+            || self.ext_texts != self.saved_ext_texts
+            || self.global_limit_kbps != self.saved_global_limit_kbps
+            || self.limit_unlimited != self.saved_limit_unlimited
+    }
+
+    fn snapshot_saved(&mut self) {
+        self.mark_saved_from(&self.form.clone());
+    }
+
+    fn mark_saved_from(&mut self, settings: &Settings) {
+        self.saved_form = settings.clone();
+        self.saved_ext_texts = settings
+            .categories
+            .iter()
+            .map(|category| category.extensions.join(", "))
+            .collect();
+        self.saved_limit_unlimited = settings.global_download_limit_bps == 0;
+        self.saved_global_limit_kbps = if self.saved_limit_unlimited {
+            "1000".to_string()
+        } else {
+            format!("{}", settings.global_download_limit_bps / 1024)
+        };
+        self.error = None;
+        self.error_category = None;
+        self.confirm_close = false;
+        self.pending_save = false;
+    }
+
+    fn revert_to_saved(&mut self) {
+        self.form = self.saved_form.clone();
+        self.ext_texts = self.saved_ext_texts.clone();
+        self.global_limit_kbps = self.saved_global_limit_kbps.clone();
+        self.limit_unlimited = self.saved_limit_unlimited;
+        self.error = None;
+        self.error_category = None;
+        self.confirm_close = false;
     }
 }
 
@@ -1661,6 +1752,8 @@ impl FlitApp {
 
     fn open_settings(&mut self, snap: &UiSnapshot) {
         self.settings.open = true;
+        self.settings.confirm_close = false;
+        self.settings.search.clear();
         self.settings.form = snap.settings.clone();
         self.settings.ext_texts = self
             .settings
@@ -1669,9 +1762,17 @@ impl FlitApp {
             .iter()
             .map(|c| c.extensions.join(", "))
             .collect();
-        self.settings.global_limit_kbps =
-            format!("{}", snap.settings.global_download_limit_bps / 1024);
+        self.settings.limit_unlimited = snap.settings.global_download_limit_bps == 0;
+        self.settings.global_limit_kbps = if self.settings.limit_unlimited {
+            "1000".to_string()
+        } else {
+            format!("{}", snap.settings.global_download_limit_bps / 1024)
+        };
         self.settings.error = None;
+        self.settings.error_category = None;
+        self.settings.last_save_ack = snap.settings_save_ack;
+        self.settings.pending_save = false;
+        self.settings.snapshot_saved();
     }
 
     fn show_add_url_dialog(&mut self, ctx: &egui::Context, snap: &UiSnapshot) {
@@ -3898,7 +3999,98 @@ impl FlitApp {
         }
     }
 
-    fn show_settings_window(&mut self, ctx: &egui::Context) {
+    fn show_settings_window(&mut self, ctx: &egui::Context, snap: &UiSnapshot) {
+        fn settings_card<F: FnOnce(&mut egui::Ui)>(
+            ui: &mut egui::Ui,
+            title: &str,
+            subtitle: &str,
+            contents: F,
+        ) {
+            egui::Frame::new()
+                .fill(ui.visuals().extreme_bg_color)
+                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                .corner_radius(8)
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(title).size(14.0).strong());
+                    if !subtitle.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(subtitle)
+                                    .size(11.5)
+                                    .color(ui.visuals().weak_text_color()),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    contents(ui);
+                });
+        }
+
+        fn settings_row<F: FnOnce(&mut egui::Ui)>(
+            ui: &mut egui::Ui,
+            label: &str,
+            help: &str,
+            contents: F,
+        ) {
+            ui.horizontal_top(|ui| {
+                let label_w = (ui.available_width() * 0.36).clamp(130.0, 220.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(label_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_min_width(label_w);
+                        ui.label(RichText::new(label).size(13.0));
+                        if !help.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(help)
+                                        .size(11.0)
+                                        .color(ui.visuals().weak_text_color()),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    },
+                );
+                contents(ui);
+            });
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+        }
+
+        fn settings_switch(ui: &mut egui::Ui, value: &mut bool) -> bool {
+            let (rect, response) = ui.allocate_exact_size(Vec2::new(38.0, 22.0), Sense::click());
+            let hovered = response.hovered();
+            let clicked = response.clicked();
+            if clicked {
+                *value = !*value;
+            }
+            let track = if *value {
+                ACCENT
+            } else if hovered {
+                ui.visuals().widgets.hovered.bg_fill
+            } else {
+                ui.visuals().widgets.inactive.bg_fill
+            };
+            ui.painter().rect_filled(rect, 11.0, track);
+            let knob_r = 8.0;
+            let knob_x = if *value {
+                rect.right() - knob_r - 3.0
+            } else {
+                rect.left() + knob_r + 3.0
+            };
+            ui.painter()
+                .circle_filled(egui::pos2(knob_x, rect.center().y), knob_r, Color32::WHITE);
+            clicked
+        }
+
+        if self.settings.pending_save && snap.settings_save_ack != self.settings.last_save_ack {
+            self.settings.last_save_ack = snap.settings_save_ack;
+            self.settings.mark_saved_from(&snap.settings);
+        }
         if !self.settings.open {
             return;
         }
@@ -3908,6 +4100,7 @@ impl FlitApp {
         let mut close = false;
         let mut check_updates = false;
         let mut show_update = false;
+        let mut discard_close = false;
         let update_status = self.update.status_line();
         let update_checking = self.update.checking;
         let update_version = self.update.latest.as_ref().map(|info| info.version.clone());
@@ -3916,16 +4109,18 @@ impl FlitApp {
         let screen = ctx.content_rect();
         let max_w = (screen.width() - 32.0).max(360.0);
         let max_h = (screen.height() - 32.0).max(300.0);
-        let min_w = 520.0_f32.min(max_w);
-        let min_h = 360.0_f32.min(max_h);
+        let min_w = 560.0_f32.min(max_w);
+        let min_h = 380.0_f32.min(max_h);
         let default_w = (screen.width() - 64.0)
-            .clamp(560.0, 860.0)
+            .clamp(640.0, 880.0)
             .min(max_w)
             .max(min_w);
         let default_h = (screen.height() - 80.0)
-            .clamp(380.0, 660.0)
+            .clamp(420.0, 660.0)
             .min(max_h)
             .max(min_h);
+        let dirty = self.settings.is_dirty();
+        let has_error = self.settings.error.is_some();
         {
             let state = &mut self.settings;
             egui::Window::new("Settings")
@@ -3943,53 +4138,62 @@ impl FlitApp {
                     } else {
                         (default_h - 40.0).max(160.0)
                     };
-                    let body_height = (inner_h - 76.0).max(140.0);
-                    let right_width = (ui.available_width() - 188.0).max(260.0);
+                    let footer_reserve = if has_error { 96.0 } else { 64.0 };
+                    let body_height = (inner_h - footer_reserve).max(140.0);
+                    let right_width = (ui.available_width() - 196.0).max(260.0);
                     ui.horizontal_top(|ui| {
                         ui.allocate_ui_with_layout(
-                            Vec2::new(170.0, body_height),
+                            Vec2::new(178.0, body_height),
                             Layout::top_down(Align::LEFT),
                             |ui| {
                                 ui.set_min_height(body_height);
                                 ui.set_max_height(body_height);
-                                egui::ScrollArea::vertical()
-                                    .id_salt("settings_nav")
-                                    .max_height(body_height)
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new("SETTINGS")
-                                                .size(11.0)
-                                                .strong()
-                                                .color(ui.visuals().weak_text_color()),
-                                        );
-                                        ui.add_space(6.0);
-                                        for tab in SettingsTab::ALL {
-                                            let selected = state.tab == tab;
-                                            let label =
-                                                if tab == SettingsTab::Updates && has_update {
-                                                    format!("{}  ●", tab.label())
-                                                } else {
-                                                    tab.label().to_string()
-                                                };
-                                            let text_color = if tab == SettingsTab::Updates
-                                                && has_update
-                                                && !selected
-                                            {
-                                                ACCENT
-                                            } else {
-                                                ui.visuals().text_color()
-                                            };
-                                            let button = egui::Button::new(
-                                                RichText::new(label)
-                                                    .size(13.0)
-                                                    .color(text_color),
-                                            )
-                                            .selected(selected);
-                                            if ui.add_sized([160.0, 32.0], button).clicked() {
-                                                state.tab = tab;
-                                            }
-                                        }
-                                    });
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.search)
+                                        .hint_text("Search settings")
+                                        .desired_width(164.0),
+                                );
+                                if !state.search.is_empty() {
+                                    if let Some(tab) = SettingsTab::search_match(&state.search) {
+                                        state.tab = tab;
+                                    }
+                                }
+                                ui.add_space(8.0);
+                                for tab in SettingsTab::ALL {
+                                    if !tab.matches_search(&state.search) {
+                                        continue;
+                                    }
+                                    let selected = state.tab == tab;
+                                    let label = if tab == SettingsTab::Updates && has_update {
+                                        format!("{}  ●", tab.label())
+                                    } else {
+                                        tab.label().to_string()
+                                    };
+                                    let text_color = if tab == SettingsTab::Updates
+                                        && has_update
+                                        && !selected
+                                    {
+                                        ACCENT
+                                    } else {
+                                        ui.visuals().text_color()
+                                    };
+                                    let button = egui::Button::new(
+                                        RichText::new(label)
+                                            .size(13.0)
+                                            .color(text_color),
+                                    )
+                                    .selected(selected);
+                                    if ui.add_sized([164.0, 34.0], button).clicked() {
+                                        state.tab = tab;
+                                    }
+                                }
+                                if state.search.trim().is_empty() {
+                                    ui.label(
+                                        RichText::new("Search jumps to the matching section.")
+                                            .size(11.0)
+                                            .color(ui.visuals().weak_text_color()),
+                                    );
+                                }
                             },
                         );
                         ui.separator();
@@ -3999,434 +4203,602 @@ impl FlitApp {
                             |ui| {
                                 ui.set_min_height(body_height);
                                 ui.set_max_height(body_height);
-                            ui.horizontal(|ui| {
-                                ui.heading(state.tab.label());
-                                if state.tab == SettingsTab::Updates {
-                                    if let Some(version) = &update_version {
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "Update {version} available"
-                                                ))
-                                                .size(12.0)
-                                                .strong()
-                                                .color(ACCENT),
-                                            );
-                                        });
-                                    }
-                                }
-                            });
-                            ui.label(
-                                RichText::new(state.tab.description())
-                                    .size(12.0)
-                                    .color(ui.visuals().weak_text_color()),
-                            );
-                            ui.add_space(8.0);
-                            let frame = egui::Frame::new()
-                                .fill(ui.visuals().faint_bg_color)
-                                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                                .corner_radius(8)
-                                .inner_margin(egui::Margin::same(12));
-                            frame.show(ui, |ui| {
-                                let card_h = (body_height - 84.0).max(80.0);
-                                let inner_card_h = (card_h - 24.0).max(56.0);
-                                ui.set_min_height(inner_card_h);
-                                ui.set_max_height(inner_card_h);
-                                egui::ScrollArea::vertical()
-                                    .id_salt("settings_content")
-                                    .max_height((inner_card_h - 4.0).max(48.0))
-                                    .show(ui, |ui| {
-                                        // Reserve a right-hand gutter so the scroll bar never
-                                        // overlaps editable fields or labels.
-                                        let content_w = (ui.available_width() - 16.0).max(200.0);
-                                        ui.set_width(content_w);
-                                        match state.tab {
-SettingsTab::Downloads => {
-    egui::Frame::new()
-        .fill(ui.visuals().extreme_bg_color)
-        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-        .corner_radius(6)
-        .inner_margin(egui::Margin::same(10))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new("DOWNLOAD LOCATION")
-                    .size(11.0)
-                    .strong()
-                    .color(ui.visuals().weak_text_color()),
-            );
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Downloads root folder");
-                let edit_w = (ui.available_width() - 92.0).clamp(220.0, 420.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.form.default_save_dir)
-                        .desired_width(edit_w),
-                );
-                if ui.button("Browse…").clicked() {
-                    if let Some(folder) = pick_folder(&state.form.default_save_dir) {
-                        state.form.default_save_dir = folder;
-                    }
-                }
-            });
-            ui.add_space(6.0);
-            ui.checkbox(
-                &mut state.form.auto_organize,
-                "Sort normal downloads into category folders by file type",
-            );
-            ui.label(
-                RichText::new("Category folders are created under the downloads root.")
-                    .size(11.5)
-                    .color(ui.visuals().weak_text_color()),
-            );
-        });
-    ui.add_space(10.0);
-    egui::Frame::new()
-        .fill(ui.visuals().extreme_bg_color)
-        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-        .corner_radius(6)
-        .inner_margin(egui::Margin::same(10))
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("CATEGORY FOLDERS")
-                        .size(11.0)
-                        .strong()
-                        .color(ui.visuals().weak_text_color()),
-                );
-                if ui.button("Reset categories").clicked() {
-                    state.form.categories = default_categories();
-                    state.ext_texts = state
-                        .form
-                        .categories
-                        .iter()
-                        .map(|c| c.extensions.join(", "))
-                        .collect();
-                }
-                if ui.button("Add category").clicked() {
-                    let mut n = state.form.categories.len() + 1;
-                    let id = loop {
-                        let candidate = format!("custom-{n}");
-                        if !state
-                            .form
-                            .categories
-                            .iter()
-                            .any(|c| c.id == candidate)
-                        {
-                            break candidate;
-                        }
-                        n += 1;
-                    };
-                    state.form.categories.push(CategoryRule {
-                        id,
-                        name: "Custom".to_string(),
-                        folder: "Custom".to_string(),
-                        extensions: Vec::new(),
-                        enabled: true,
-                        builtin: false,
-                    });
-                    state.ext_texts.push(String::new());
-                }
-            });
-            ui.add_space(6.0);
-            let mut remove_category: Option<usize> = None;
-            {
-                let categories = &mut state.form.categories;
-                let ext_texts = &mut state.ext_texts;
-                if ext_texts.len() < categories.len() {
-                    ext_texts.resize(categories.len(), String::new());
-                }
-                for (i, cat) in categories.iter_mut().enumerate() {
-                    egui::Frame::new()
-                        .fill(ui.visuals().faint_bg_color)
-                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                        .corner_radius(6)
-                        .inner_margin(egui::Margin::same(8))
-                        .show(ui, |ui| {
-                            let full_w = ui.available_width();
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add(egui::Checkbox::without_text(&mut cat.enabled))
-                                    .on_hover_text(
-                                        "Include this category when sorting normal downloads",
-                                    );
-                                ui.label("Name");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut cat.name)
-                                        .desired_width((full_w * 0.26).clamp(80.0, 130.0)),
-                                );
-                                ui.label("Folder");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut cat.folder)
-                                        .desired_width((full_w * 0.26).clamp(80.0, 130.0)),
-                                );
-                                if cat.builtin {
-                                    ui.label(
-                                        RichText::new("Built-in")
-                                            .size(11.0)
-                                            .color(ui.visuals().weak_text_color()),
-                                    );
-                                } else if ui.small_button("Remove").clicked() {
-                                    remove_category = Some(i);
-                                }
-                            });
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label("Extensions");
-                                if cat.id == "other" {
-                                    ui.label(
-                                        RichText::new("Catch-all for unmatched files")
-                                            .size(11.5)
-                                            .color(ui.visuals().weak_text_color()),
-                                    );
-                                } else {
-                                    let ext_w =
-                                        (ui.available_width() - 8.0).clamp(150.0, 420.0);
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut ext_texts[i])
-                                            .hint_text("mkv, mp4, ...")
-                                            .desired_width(ext_w),
-                                    );
-                                }
-                            });
-                        });
-                    ui.add_space(4.0);
-                }
-            }
-            if let Some(index) = remove_category {
-                if index < state.form.categories.len() {
-                    state.form.categories.remove(index);
-                }
-                if index < state.ext_texts.len() {
-                    state.ext_texts.remove(index);
-                }
-            }
-            ui.label(
-                RichText::new("Disabled categories are skipped. Unmatched files go to the enabled “Other” folder, or the downloads root if “Other” is disabled. Extensions must be unique across enabled categories.")
-                    .size(11.0)
-                    .color(ui.visuals().weak_text_color()),
-            );
-        });
-    ui.add_space(10.0);
-    egui::Frame::new()
-        .fill(ui.visuals().extreme_bg_color)
-        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-        .corner_radius(6)
-        .inner_margin(egui::Margin::same(10))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new("CONNECTIONS & SPEED")
-                    .size(11.0)
-                    .strong()
-                    .color(ui.visuals().weak_text_color()),
-            );
-            ui.add_space(4.0);
-            egui::Grid::new("settings_downloads")
-                .num_columns(2)
-                .spacing([12.0, 8.0])
-                .show(ui, |ui| {
-                    ui.label("Connections per download");
-                    ui.add(
-                        egui::DragValue::new(&mut state.form.default_connections)
-                            .range(1..=32),
-                    );
-                    ui.end_row();
-                    ui.label("Global download limit (KB/s, 0 = unlimited)");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.global_limit_kbps)
-                            .desired_width(100.0),
-                    );
-                    ui.end_row();
-                });
-        });
-}
-                                        SettingsTab::Appearance => {
-                                            ui.checkbox(
-                                                &mut state.form.close_to_tray,
-                                                "Closing the window hides Flit to the tray",
-                                            );
-                                            ui.checkbox(
-                                                &mut state.form.start_minimized_to_tray,
-                                                "Start minimized to tray (when launched from Windows)",
-                                            );
-                                            ui.checkbox(
-                                                &mut state.form.start_with_windows,
-                                                "Start Flit with Windows",
-                                            );
-                                            ui.add_space(10.0);
-                                            ui.horizontal(|ui| {
-                                                ui.label("Theme");
-                                                egui::ComboBox::from_id_salt("theme_combo")
-                                                    .selected_text(state.form.theme.label())
-                                                    .show_ui(ui, |ui| {
-                                                        for theme in [
-                                                            ThemePreference::System,
-                                                            ThemePreference::Light,
-                                                            ThemePreference::Dark,
-                                                        ] {
-                                                            ui.selectable_value(
-                                                                &mut state.form.theme,
-                                                                theme,
-                                                                theme.label(),
-                                                            );
-                                                        }
-                                                    });
-                                            });
-                                        }
-                                        SettingsTab::Torrents => {
-                                            ui.checkbox(
-                                                &mut state.form.seed_after_complete,
-                                                "Keep seeding after a torrent finishes (off by default)",
-                                            );
-                                            ui.add_space(6.0);
-                                            ui.add_enabled_ui(state.form.seed_after_complete, |ui| {
-                                                egui::Grid::new("settings_seed")
-                                                    .num_columns(2)
-                                                    .spacing([12.0, 8.0])
-                                                    .show(ui, |ui| {
-                                                        ui.label("Stop at share ratio (0 = no ratio limit)");
-                                                        ui.add(
-                                                            egui::DragValue::new(&mut state.form.seed_ratio_limit)
-                                                                .range(0.0..=100.0)
-                                                                .speed(0.05)
-                                                                .max_decimals(2),
-                                                        );
-                                                        ui.end_row();
-                                                        ui.label("Stop after (minutes, 0 = no time limit)");
-                                                        ui.add(
-                                                            egui::DragValue::new(&mut state.form.seed_time_limit_minutes)
-                                                                .range(0..=100000),
-                                                        );
-                                                        ui.end_row();
-                                                    });
-                                            });
-                                            ui.add_space(8.0);
-                                            ui.label(
-                                                RichText::new("Torrents are not sorted by category; they always default to the Torrents folder under your downloads root.")
-                                                    .size(11.5)
-                                                    .color(ui.visuals().weak_text_color()),
-                                            );
-                                        }
-                                        SettingsTab::Browser => {
-                                            ui.label(
-                                                RichText::new("Flit's extension has a fixed ID, and its browser host is registered automatically by the installer (or Register below). Load the extension/ folder unpacked once in Chrome or Brave — no ID copy/paste is needed. The field below is only for an extra/store-published extension ID.")
-                                                    .size(12.0)
-                                                    .color(ui.visuals().weak_text_color()),
-                                            );
-                                            ui.add_space(8.0);
-                                            ui.horizontal(|ui| {
-                                                ui.label("Extra extension ID");
-                                                ui.add(
-                                                    egui::TextEdit::singleline(&mut state.form.browser_extension_id)
-                                                        .hint_text("Pinned unpacked ID is used automatically")
-                                                        .desired_width(360.0),
-                                                );
-                                            });
-                                            ui.add_space(6.0);
-                                            if ui.button("Register browser host").clicked() {
-                                                register = true;
-                                            }
-                                            ui.label(
-                                                RichText::new("Auto-capture can be paused in the extension popup. Flit must be running in the tray.")
-                                                    .size(11.5)
-                                                    .color(ui.visuals().weak_text_color()),
-                                            );
-                                        }
-                                        SettingsTab::Updates => {
-                                            ui.checkbox(
-                                                &mut state.form.check_for_updates,
-                                                "Check for updates automatically (at most once a day)",
-                                            );
-                                            ui.add_space(6.0);
-                                            ui.horizontal_wrapped(|ui| {
-                                                if ui
-                                                    .add_enabled(
-                                                        !update_checking,
-                                                        egui::Button::new("Check for updates"),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    check_updates = true;
-                                                }
-                                                if !update_status.is_empty() {
-                                                    ui.label(
-                                                        RichText::new(&update_status)
-                                                            .size(11.5)
-                                                            .color(if update_error {
-                                                                RED
-                                                            } else {
-                                                                ui.visuals().weak_text_color()
-                                                            }),
-                                                    );
-                                                }
-                                            });
-                                            if let Some(version) = &update_version {
-                                                ui.add_space(10.0);
-                                                let card = egui::Frame::new()
-                                                    .fill(Color32::from_rgba_unmultiplied(37, 99, 235, 35))
-                                                    .stroke(Stroke::new(1.0, ACCENT))
-                                                    .corner_radius(8)
-                                                    .inner_margin(egui::Margin::same(12));
-                                                card.show(ui, |ui| {
-                                                    ui.set_min_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.heading(state.tab.label());
+                                    if state.tab == SettingsTab::Updates {
+                                        if let Some(version) = &update_version {
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
                                                     ui.label(
                                                         RichText::new(format!(
-                                                            "Flit {version} is available"
+                                                            "Update {version} available"
                                                         ))
-                                                        .size(14.0)
+                                                        .size(12.0)
                                                         .strong()
                                                         .color(ACCENT),
                                                     );
-                                                    ui.label(
-                                                        RichText::new("Open the update dialog to read the release notes and install the update.")
-                                                            .size(11.5)
-                                                            .color(ui.visuals().weak_text_color()),
-                                                    );
-                                                    ui.add_space(8.0);
-                                                    if ui.add(primary_button("Show update")).clicked() {
-                                                        show_update = true;
-                                                    }
-                                                });
-                                            }
+                                                },
+                                            );
                                         }
+                                    }
+                                });
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(state.tab.description())
+                                            .size(12.0)
+                                            .color(ui.visuals().weak_text_color()),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(8.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("settings_content")
+                                    .max_height((body_height - 64.0).max(120.0))
+                                    .show(ui, |ui| {
+                                        // Gutter prevents the scrollbar covering fields/text.
+                                        let content_w =
+                                            (ui.available_width() - 16.0).max(200.0);
+                                        ui.set_width(content_w);
+                                        match state.tab {
+                                            SettingsTab::Downloads => {
+                                                settings_card(
+                                                    ui,
+                                                    "Destination",
+                                                    "Where new downloads are saved before category sorting.",
+                                                    |ui| {
+                                                        settings_row(
+                                                            ui,
+                                                            "Normal downloads folder",
+                                                            "New HTTP downloads start here. Torrents use their own default folder.",
+                                                            |ui| {
+                                                                let edit_w = (ui.available_width() - 150.0).clamp(170.0, 420.0);
+                                                                ui.add(egui::TextEdit::singleline(
+                                                                    &mut state.form.default_save_dir,
+                                                                ).desired_width(edit_w));
+                                                                if ui.button("Browse…").clicked() {
+                                                                    if let Some(folder) = pick_folder(&state.form.default_save_dir) {
+                                                                        state.form.default_save_dir = folder;
+                                                                    }
+                                                                }
+                                                                if ui.button("Open").on_hover_text("Open downloads root in Explorer").clicked() {
+                                                                    let root = PathBuf::from(state.form.default_save_dir.trim());
+                                                                    match std::fs::create_dir_all(&root) {
+                                                                        Ok(()) => {
+                                                                            if let Err(e) = open::that(&root) {
+                                                                                state.error = Some(format!("Could not open downloads folder: {e}"));
+                                                                                state.error_category = None;
+                                                                            }
+                                                                        }
+                                                                        Err(e) => {
+                                                                            state.error = Some(format!("Could not create downloads root folder: {e}"));
+                                                                            state.error_category = None;
+                                                                        }
+                                                                    }
+                                                                }
+                                                                if state.error_category.is_none() {
+                                                                    if let Some(err) = &state.error {
+                                                                        ui.label(RichText::new(err).color(RED).size(11.5));
+                                                                    }
+                                                                }
+                                                            },
+                                                        );
+                                                        settings_row(
+                                                            ui,
+                                                            "Organize by category",
+                                                            "Sort normal downloads into the folders below.",
+                                                            |ui| {
+                                                                settings_switch(ui, &mut state.form.auto_organize);
+                                                            },
+                                                        );
+                                                        settings_row(
+                                                            ui,
+                                                            "Torrent default folder",
+                                                            "Torrents are not category-sorted.",
+                                                            |ui| {
+                                                                let path = if state.form.default_torrent_dir.trim().is_empty() {
+                                                                    format!("{}\\Torrents", state.form.default_save_dir.trim().trim_end_matches(['\\', '/']))
+                                                                } else {
+                                                                    state.form.default_torrent_dir.trim().to_string()
+                                                                };
+                                                                let resp = ui.add(egui::Label::new(RichText::new(&path).monospace().size(12.0)).truncate());
+                                                                resp.on_hover_text(&path);
+                                                                if ui.small_button("Change…").clicked() {
+                                                                    state.tab = SettingsTab::Torrents;
+                                                                }
+                                                            },
+                                                        );
+                                                    },
+                                                );
+                                                ui.add_space(10.0);
+                                                settings_card(
+                                                    ui,
+                                                    "Category folders",
+                                                    "Extensions determine where a new normal download is saved. Torrents are not sorted by category.",
+                                                    |ui| {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            if ui.button("Reset categories").clicked() {
+                                                                state.form.categories = default_categories();
+                                                                state.ext_texts = state.form.categories.iter().map(|c| c.extensions.join(", ")).collect();
+                                                            }
+                                                            if ui.button("Add category").clicked() {
+                                                                let mut n = state.form.categories.len() + 1;
+                                                                let id = loop {
+                                                                    let candidate = format!("custom-{n}");
+                                                                    if !state.form.categories.iter().any(|c| c.id == candidate) { break candidate; }
+                                                                    n += 1;
+                                                                };
+                                                                state.form.categories.push(CategoryRule {
+                                                                    id,
+                                                                    name: "Custom".to_string(),
+                                                                    folder: "Custom".to_string(),
+                                                                    extensions: Vec::new(),
+                                                                    enabled: true,
+                                                                    builtin: false,
+                                                                });
+                                                                state.ext_texts.push(String::new());
+                                                            }
+                                                            ui.label(RichText::new(format!("{} categories", state.form.categories.len())).size(11.5).color(ui.visuals().weak_text_color()));
+                                                        });
+                                                        ui.add_space(8.0);
+                                                        let mut remove_category: Option<usize> = None;
+                                                        if state.ext_texts.len() < state.form.categories.len() {
+                                                            state.ext_texts.resize(state.form.categories.len(), String::new());
+                                                        }
+                                                        let table_w = ui.available_width();
+                                                        if table_w >= 560.0 {
+                                                            if state.error_category.is_some() {
+                                                                if let Some(err) = &state.error {
+                                                                    ui.label(RichText::new(err).color(RED).size(11.5));
+                                                                    ui.add_space(6.0);
+                                                                }
+                                                            }
+                                                            let switch_w = 46.0;
+                                                            let action_w = 78.0;
+                                                            let gaps_w = 32.0;
+                                                            let remaining = (table_w - switch_w - action_w - gaps_w).max(280.0);
+                                                            let name_w = (remaining * 0.24).clamp(120.0, 170.0);
+                                                            let folder_w = (remaining * 0.24).clamp(120.0, 170.0);
+                                                            let ext_w = (remaining - name_w - folder_w).max(160.0);
+                                                            let header = |ui: &mut egui::Ui| {
+                                                                ui.allocate_ui_with_layout(
+                                                                    Vec2::new(switch_w, 20.0),
+                                                                    Layout::left_to_right(Align::Center),
+                                                                    |ui| { ui.label(RichText::new("On").size(11.0).strong()); },
+                                                                );
+                                                                ui.allocate_ui_with_layout(
+                                                                    Vec2::new(name_w, 20.0),
+                                                                    Layout::left_to_right(Align::Center),
+                                                                    |ui| { ui.label(RichText::new("Category").size(11.0).strong()); },
+                                                                );
+                                                                ui.allocate_ui_with_layout(
+                                                                    Vec2::new(folder_w, 20.0),
+                                                                    Layout::left_to_right(Align::Center),
+                                                                    |ui| { ui.label(RichText::new("Folder").size(11.0).strong()); },
+                                                                );
+                                                                ui.allocate_ui_with_layout(
+                                                                    Vec2::new(ext_w, 20.0),
+                                                                    Layout::left_to_right(Align::Center),
+                                                                    |ui| { ui.label(RichText::new("Extensions").size(11.0).strong()); },
+                                                                );
+                                                                ui.allocate_ui_with_layout(
+                                                                    Vec2::new(action_w, 20.0),
+                                                                    Layout::left_to_right(Align::Center),
+                                                                    |ui| { ui.label(RichText::new("").size(11.0).strong()); },
+                                                                );
+                                                            };
+                                                            ui.horizontal(|ui| header(ui));
+                                                            ui.separator();
+                                                            for (i, cat) in state.form.categories.iter_mut().enumerate() {
+                                                                ui.horizontal(|ui| {
+                                                                    ui.allocate_ui_with_layout(
+                                                                        Vec2::new(switch_w, 28.0),
+                                                                        Layout::left_to_right(Align::Center),
+                                                                        |ui| {
+                                                                            ui.set_min_width(switch_w);
+                                                                            settings_switch(ui, &mut cat.enabled);
+                                                                        },
+                                                                    );
+                                                                    ui.allocate_ui_with_layout(
+                                                                        Vec2::new(name_w, 28.0),
+                                                                        Layout::left_to_right(Align::Center),
+                                                                        |ui| {
+                                                                            ui.set_min_width(name_w);
+                                                                            ui.add(egui::TextEdit::singleline(&mut cat.name).desired_width(name_w));
+                                                                        },
+                                                                    );
+                                                                    ui.allocate_ui_with_layout(
+                                                                        Vec2::new(folder_w, 28.0),
+                                                                        Layout::left_to_right(Align::Center),
+                                                                        |ui| {
+                                                                            ui.set_min_width(folder_w);
+                                                                            ui.add(egui::TextEdit::singleline(&mut cat.folder).desired_width(folder_w));
+                                                                        },
+                                                                    );
+                                                                    ui.allocate_ui_with_layout(
+                                                                        Vec2::new(ext_w, 28.0),
+                                                                        Layout::left_to_right(Align::Center),
+                                                                        |ui| {
+                                                                            ui.set_min_width(ext_w);
+                                                                            if cat.id == "other" {
+                                                                                ui.label(RichText::new("Catch-all").size(11.5).color(ui.visuals().weak_text_color()));
+                                                                            } else {
+                                                                                let ext_resp = ui.add(egui::TextEdit::singleline(&mut state.ext_texts[i]).hint_text("mkv, mp4, ...").desired_width(ext_w));
+                                                                                ext_resp.on_hover_text(state.ext_texts[i].clone());
+                                                                            }
+                                                                        },
+                                                                    );
+                                                                    ui.allocate_ui_with_layout(
+                                                                        Vec2::new(action_w, 28.0),
+                                                                        Layout::left_to_right(Align::Center),
+                                                                        |ui| {
+                                                                            ui.set_min_width(action_w);
+                                                                            if cat.builtin {
+                                                                                ui.label(RichText::new("Built-in").size(11.0).color(ui.visuals().weak_text_color()));
+                                                                            } else if ui.small_button("Remove").clicked() {
+                                                                                remove_category = Some(i);
+                                                                            }
+                                                                        },
+                                                                    );
+                                                                });
+                                                                ui.separator();
+                                                            }
+                                                        } else {
+                                                            for (i, cat) in state.form.categories.iter_mut().enumerate() {
+                                                                egui::Frame::new()
+                                                                    .fill(ui.visuals().faint_bg_color)
+                                                                    .corner_radius(6)
+                                                                    .inner_margin(egui::Margin::same(8))
+                                                                    .show(ui, |ui| {
+                                                                        let name_w = (ui.available_width() * 0.36).clamp(90.0, 150.0);
+                                                                        ui.horizontal_wrapped(|ui| {
+                                                                            settings_switch(ui, &mut cat.enabled);
+                                                                            ui.add(egui::TextEdit::singleline(&mut cat.name).desired_width(name_w));
+                                                                            ui.add(egui::TextEdit::singleline(&mut cat.folder).desired_width(name_w));
+                                                                            if cat.builtin {
+                                                                                ui.label(RichText::new("Built-in").size(11.0).color(ui.visuals().weak_text_color()));
+                                                                            } else if ui.small_button("Remove").clicked() {
+                                                                                remove_category = Some(i);
+                                                                            }
+                                                                        });
+                                                                        ui.horizontal_wrapped(|ui| {
+                                                                            ui.label("Extensions");
+                                                                            if cat.id == "other" {
+                                                                                ui.label(RichText::new("Catch-all for unmatched files").size(11.5).color(ui.visuals().weak_text_color()));
+                                                                            } else {
+                                                                                let ext_w = (ui.available_width() - 8.0).clamp(150.0, 420.0);
+                                                                                ui.add(egui::TextEdit::singleline(&mut state.ext_texts[i]).hint_text("mkv, mp4, ...").desired_width(ext_w));
+                                                                            }
+                                                                        });
+                                                                        if state.error_category == Some(i) {
+                                                                            if let Some(err) = &state.error {
+                                                                                ui.label(RichText::new(err).color(RED).size(11.0));
+                                                                            }
+                                                                        }
+                                                                    });
+                                                                ui.add_space(4.0);
+                                                            }
+                                                        }
+                                                        if let Some(index) = remove_category {
+                                                            if index < state.form.categories.len() { state.form.categories.remove(index); }
+                                                            if index < state.ext_texts.len() { state.ext_texts.remove(index); }
+                                                        }
+                                                        ui.label(RichText::new("Disabled categories are skipped. Extensions must be unique across enabled categories.").size(11.0).color(ui.visuals().weak_text_color()));
+                                                    },
+                                                );
+                                                ui.add_space(10.0);
+                                                settings_card(
+                                                    ui,
+                                                    "Connections & speed",
+                                                    "Defaults used by new downloads. Existing downloads keep their current settings.",
+                                                    |ui| {
+                                                        settings_row(
+                                                            ui,
+                                                            "Connections per download",
+                                                            "More connections can help resumable HTTP downloads.",
+                                                            |ui| {
+                                                                ui.add(egui::Slider::new(&mut state.form.default_connections, 1..=32).text(""));
+                                                                ui.label(format!("{} connections", state.form.default_connections));
+                                                            },
+                                                        );
+                                                        settings_row(
+                                                            ui,
+                                                            "Global download limit",
+                                                            "Leave unlimited unless you want all downloads slowed down.",
+                                                            |ui| {
+                                                                if ui.selectable_label(state.limit_unlimited, "Unlimited").clicked() {
+                                                                    state.limit_unlimited = true;
+                                                                }
+                                                                if ui.selectable_label(!state.limit_unlimited, "Custom").clicked() {
+                                                                    state.limit_unlimited = false;
+                                                                    if state.global_limit_kbps.trim() == "0" { state.global_limit_kbps = "1000".to_string(); }
+                                                                }
+                                                                if !state.limit_unlimited {
+                                                                    ui.label("KB/s");
+                                                                    ui.add(egui::TextEdit::singleline(&mut state.global_limit_kbps).desired_width(90.0));
+                                                                }
+                                                            },
+                                                        );
+                                                    },
+                                                );
+                                            }
+                                            SettingsTab::Torrents => {
+                                                settings_card(
+                                                    ui,
+                                                    "Torrent downloads",
+                                                    "Torrents default to the Torrents folder and are not sorted by category.",
+                                                    |ui| {
+                                                        let derived_path = format!("{}\\Torrents", state.form.default_save_dir.trim().trim_end_matches(['\\', '/']));
+                                                        let mut separate_folder = !state.form.default_torrent_dir.trim().is_empty();
+                                                        settings_row(
+                                                            ui,
+                                                            "Separate torrent folder",
+                                                            "When off, torrents follow the downloads root.",
+                                                            |ui| {
+                                                                if settings_switch(ui, &mut separate_folder) {
+                                                                    state.form.default_torrent_dir = if separate_folder {
+                                                                        derived_path.clone()
+                                                                    } else {
+                                                                        String::new()
+                                                                    };
+                                                                }
+                                                            },
+                                                        );
+                                                        if separate_folder {
+                                                            settings_row(
+                                                                ui,
+                                                                "Default torrent folder",
+                                                                "Used for new torrents. The Add Torrent dialog can still override it per torrent.",
+                                                                |ui| {
+                                                                    let edit_w = (ui.available_width() - 190.0).clamp(170.0, 360.0);
+                                                                    ui.add(egui::TextEdit::singleline(&mut state.form.default_torrent_dir).desired_width(edit_w));
+                                                                    if ui.button("Browse…").clicked() {
+                                                                        let initial = if state.form.default_torrent_dir.trim().is_empty() { derived_path.clone() } else { state.form.default_torrent_dir.clone() };
+                                                                        if let Some(folder) = pick_folder(&initial) {
+                                                                            state.form.default_torrent_dir = folder;
+                                                                        }
+                                                                    }
+                                                                    if ui.button("Open").on_hover_text("Open default torrent folder in Explorer").clicked() {
+                                                                        let folder = PathBuf::from(state.form.default_torrent_dir.trim());
+                                                                        match std::fs::create_dir_all(&folder) {
+                                                                            Ok(()) => {
+                                                                                if let Err(e) = open::that(&folder) {
+                                                                                    state.error = Some(format!("Could not open torrent folder: {e}"));
+                                                                                    state.error_category = None;
+                                                                                }
+                                                                            }
+                                                                            Err(e) => {
+                                                                                state.error = Some(format!("Could not create torrent folder: {e}"));
+                                                                                state.error_category = None;
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                },
+                                                            );
+                                                        } else {
+                                                            settings_row(
+                                                                ui,
+                                                                "Default folder",
+                                                                "Follows your downloads root.",
+                                                                |ui| {
+                                                                    let resp = ui.add(egui::Label::new(RichText::new(&derived_path).monospace().size(12.0)).truncate());
+                                                                    resp.on_hover_text(&derived_path);
+                                                                },
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                                ui.add_space(10.0);
+                                                settings_card(
+                                                    ui,
+                                                    "Seeding",
+                                                    "Continue uploading after a torrent finishes downloading.",
+                                                    |ui| {
+                                                        settings_row(
+                                                            ui,
+                                                            "Keep seeding",
+                                                            "Off by default. Flit pauses completed torrents unless this is on.",
+                                                            |ui| { settings_switch(ui, &mut state.form.seed_after_complete); },
+                                                        );
+                                                        ui.add_enabled_ui(state.form.seed_after_complete, |ui| {
+                                                            settings_row(ui, "Stop at share ratio", "0 means no ratio limit.", |ui| {
+                                                                ui.add(egui::DragValue::new(&mut state.form.seed_ratio_limit).range(0.0..=100.0).speed(0.05).max_decimals(2));
+                                                                ui.label("ratio");
+                                                            });
+                                                            settings_row(ui, "Stop after", "0 means no time limit. Applies to seeding only.", |ui| {
+                                                                ui.add(egui::DragValue::new(&mut state.form.seed_time_limit_minutes).range(0..=100000));
+                                                                ui.label("minutes");
+                                                            });
+                                                        });
+                                                    },
+                                                );
+                                                ui.add_space(10.0);
+                                                settings_card(
+                                                    ui,
+                                                    "Network",
+                                                    "Peer discovery used when the torrent engine starts.",
+                                                    |ui| {
+                                                        settings_row(
+                                                            ui,
+                                                            "Enable DHT",
+                                                            "Applies next time Flit starts.",
+                                                            |ui| { settings_switch(ui, &mut state.form.torrent_dht); },
+                                                        );
+                                                    },
+                                                );
+                                            }
+                                            SettingsTab::General => {
+                                                settings_card(
+                                                    ui,
+                                                    "Appearance",
+                                                    "Theme used by the Flit window.",
+                                                    |ui| {
+                                                        settings_row(ui, "Theme", "", |ui| {
+                                                            for theme in [ThemePreference::System, ThemePreference::Light, ThemePreference::Dark] {
+                                                                if ui.selectable_label(state.form.theme == theme, theme.label()).clicked() {
+                                                                    state.form.theme = theme;
+                                                                }
+                                                            }
+                                                        });
+                                                    },
+                                                );
+                                                ui.add_space(10.0);
+                                                settings_card(
+                                                    ui,
+                                                    "Window & tray",
+                                                    "What happens when you close the main window.",
+                                                    |ui| {
+                                                        settings_row(ui, "Close to tray", "Closing the window hides Flit instead of exiting.", |ui| { settings_switch(ui, &mut state.form.close_to_tray); });
+                                                        settings_row(ui, "Start minimized", "When launched from Windows, start hidden in the tray.", |ui| { settings_switch(ui, &mut state.form.start_minimized_to_tray); });
+                                                    },
+                                                );
+                                                ui.add_space(10.0);
+                                                settings_card(
+                                                    ui,
+                                                    "Startup",
+                                                    "Launch Flit automatically when you sign in.",
+                                                    |ui| {
+                                                        settings_row(ui, "Start with Windows", "Starts Flit minimized to the tray.", |ui| { settings_switch(ui, &mut state.form.start_with_windows); });
+                                                    },
+                                                );
+                                            }
+                                            SettingsTab::Browser => {
+                                                settings_card(
+                                                    ui,
+                                                    "Browser extension",
+                                                    "Chrome, Brave, Chromium, and Edge share the same native host registration.",
+                                                    |ui| {
+                                                        settings_row(ui, "Extension ID", "Flit uses a pinned unpacked ID. Load the extension folder once in your browser.", |ui| {
+                                                            let path = flit_core::paths::app_data_dir().join("native-host");
+                                                            let resp = ui.add(egui::Label::new(RichText::new(path.display().to_string()).monospace().size(12.0)).truncate());
+                                                            resp.on_hover_text(path.display().to_string());
+                                                        });
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            if ui.add(primary_button("Register browser host")).clicked() { register = true; }
+                                                            ui.label(RichText::new("Auto-capture can be paused in the extension popup. Flit must be running in the tray.").size(11.5).color(ui.visuals().weak_text_color()));
+                                                        });
+                                                    },
+                                                );
+                                                ui.add_space(10.0);
+                                                settings_card(
+                                                    ui,
+                                                    "Advanced",
+                                                    "Only needed for a store-published or extra extension ID.",
+                                                    |ui| {
+                                                        settings_row(ui, "Extra extension ID", "Leave empty to use the pinned unpacked ID.", |ui| {
+                                                            let w = (ui.available_width() - 8.0).clamp(180.0, 360.0);
+                                                            ui.add(egui::TextEdit::singleline(&mut state.form.browser_extension_id).hint_text("Pinned unpacked ID is used automatically").desired_width(w));
+                                                        });
+                                                    },
+                                                );
+                                            }
+                                            SettingsTab::Updates => {
+                                                settings_card(
+                                                    ui,
+                                                    "Updates",
+                                                    "Check GitHub Releases for a newer Flit version.",
+                                                    |ui| {
+                                                        settings_row(ui, "Check automatically", "At most once a day on startup.", |ui| { settings_switch(ui, &mut state.form.check_for_updates); });
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            if ui.add_enabled(!update_checking, egui::Button::new("Check for updates")).clicked() { check_updates = true; }
+                                                            if !update_status.is_empty() {
+                                                                ui.label(RichText::new(&update_status).size(11.5).color(if update_error { RED } else { ui.visuals().weak_text_color() }));
+                                                            }
+                                                        });
+                                                        if let Some(version) = &update_version {
+                                                            ui.add_space(8.0);
+                                                            egui::Frame::new()
+                                                                .fill(Color32::from_rgba_unmultiplied(37, 99, 235, 35))
+                                                                .stroke(Stroke::new(1.0, ACCENT))
+                                                                .corner_radius(8)
+                                                                .inner_margin(egui::Margin::same(12))
+                                                                .show(ui, |ui| {
+                                                                    ui.label(RichText::new(format!("Flit {version} is available")).size(14.0).strong().color(ACCENT));
+                                                                    ui.label(RichText::new("Open the update dialog to read the release notes and install the update.").size(11.5).color(ui.visuals().weak_text_color()));
+                                                                    ui.add_space(8.0);
+                                                                    if ui.add(primary_button("Show update")).clicked() { show_update = true; }
+                                                                });
+                                                        }
+                                                    },
+                                                );
+                                                ui.add_space(10.0);
+                                                settings_card(
+                                                    ui,
+                                                    "Storage & data",
+                                                    "Where Flit keeps its settings, database, and logs.",
+                                                    |ui| {
+                                                        let rows = [
+                                                            ("Config", flit_core::paths::config_path()),
+                                                            ("Database", flit_core::paths::db_path()),
+                                                            ("Logs", flit_core::paths::log_dir()),
+                                                        ];
+                                                        for (label, path) in rows {
+                                                            let path_text = path.display().to_string();
+                                                            settings_row(ui, label, "", |ui| {
+                                                                let resp = ui.add(egui::Label::new(RichText::new(&path_text).monospace().size(12.0)).truncate());
+                                                                resp.on_hover_text(&path_text);
+                                                                if ui.small_button("Copy").clicked() { ui.ctx().copy_text(path_text.clone()); }
+                                                                if ui.small_button("Open").clicked() {
+                                                                    let folder = if path.is_dir() { path.clone() } else { path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| path.clone()) };
+                                                                    let _ = std::fs::create_dir_all(&folder);
+                                                                    let _ = open::that(folder);
+                                                                }
+                                                            });
+                                                        }
+                                                    },
+                                                );
+                                            }
                                         }
                                     });
                             });
                         });
-                    });
                     ui.add_space(6.0);
                     ui.separator();
                     if let Some(err) = &state.error {
                         ui.add(egui::Label::new(RichText::new(err).color(RED).size(12.0)).wrap());
                     }
-                    ui.horizontal(|ui| {
-                        if ui.add(primary_button("Save settings")).clicked() {
-                            match state.global_limit_kbps.trim().parse::<u64>() {
-                                Ok(kbps) => match validate_settings_form(state) {
-                                    Ok(()) => {
-                                        state.form.global_download_limit_bps =
-                                            kbps.saturating_mul(1024);
-                                        state.error = None;
-                                        save = true;
-                                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(dirty, primary_button("Save settings")).clicked() {
+                            if state.limit_unlimited {
+                                state.form.global_download_limit_bps = 0;
+                                match validate_settings_form(state) {
+                                    Ok(()) => { state.error = None; save = true; }
                                     Err(e) => state.error = Some(e),
-                                },
-                                Err(_) => {
-                                    state.error = Some("Global speed limit must be a number in KB/s (0 = unlimited).".into());
+                                }
+                            } else {
+                                match state.global_limit_kbps.trim().parse::<u64>() {
+                                    Ok(kbps) if kbps > 0 => match validate_settings_form(state) {
+                                        Ok(()) => {
+                                            state.form.global_download_limit_bps = kbps.saturating_mul(1024);
+                                            state.error = None;
+                                            save = true;
+                                        }
+                                        Err(e) => state.error = Some(e),
+                                    },
+                                    _ => {
+                                        state.error = Some("Enter a global speed limit greater than 0 KB/s, or choose Unlimited.".into());
+                                        state.error_category = None;
+                                    }
                                 }
                             }
                         }
+                        if ui.add_enabled(dirty, egui::Button::new("Cancel")).clicked() {
+                            state.revert_to_saved();
+                        }
                         if ui.button("Close").clicked() {
-                            close = true;
+                            if dirty { state.confirm_close = true; } else { close = true; }
+                        }
+                        if dirty {
+                            ui.label(RichText::new("Unsaved changes").size(11.5).color(AMBER));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!("Flit {}", env!("CARGO_PKG_VERSION")))
-                                    .size(11.0)
-                                    .color(ui.visuals().weak_text_color()),
-                            );
+                            ui.label(RichText::new(format!("Flit {}", env!("CARGO_PKG_VERSION"))).size(11.0).color(ui.visuals().weak_text_color()));
                         });
                     });
                 });
         }
         if save {
+            self.settings.pending_save = true;
             self.handle
                 .send(Command::SaveSettings(self.settings.form.clone()));
         }
@@ -4442,10 +4814,41 @@ SettingsTab::Downloads => {
         if show_update {
             self.update.dialog_open = true;
         }
-        if close || !open {
+        if self.settings.confirm_close {
+            let size = responsive_dialog_size(ctx, 420.0, 180.0, 360.0, 150.0);
+            egui::Window::new("Discard changes?")
+                .resizable(false)
+                .collapsible(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .default_width(size.width)
+                .min_width(size.min_width)
+                .max_width(size.max_width)
+                .max_height(size.max_height)
+                .show(ctx, |ui| {
+                    ui.add(egui::Label::new("You have unsaved Settings changes.").wrap());
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add(egui::Button::new("Discard changes").fill(RED))
+                            .clicked()
+                        {
+                            discard_close = true;
+                        }
+                        if ui.button("Keep editing").clicked() {
+                            self.settings.confirm_close = false;
+                        }
+                    });
+                });
+        }
+        if discard_close {
+            self.settings.confirm_close = false;
             self.settings.open = false;
-        } else {
-            self.settings.open = open;
+        } else if close || !open {
+            if self.settings.is_dirty() && !self.settings.confirm_close {
+                self.settings.confirm_close = true;
+            } else if !self.settings.confirm_close {
+                self.settings.open = false;
+            }
         }
     }
 
@@ -4833,7 +5236,7 @@ impl eframe::App for FlitApp {
         self.show_add_links_dialog(&ctx, &snap);
         self.show_torrent_dialog(&ctx, &snap);
         self.show_scheduler_window(&ctx, &snap);
-        self.show_settings_window(&ctx);
+        self.show_settings_window(&ctx, &snap);
         self.show_update_dialog(&ctx);
         self.show_open_error_dialog(&ctx, &snap);
         self.show_details_window(&ctx, &snap);
@@ -5482,14 +5885,14 @@ fn pick_folder(initial: &str) -> Option<String> {
 }
 
 fn torrent_default_dir(settings: &Settings) -> String {
-    PathBuf::from(settings.default_save_dir.trim())
-        .join("Torrents")
+    settings
+        .resolved_torrent_dir()
         .to_string_lossy()
         .to_string()
 }
 
 /// Resolve the folder shown for one Add Links row: the dialog-wide specific folder when selected,
-/// otherwise the torrent default (`<root>\Torrents`) or the automatic category rule.
+/// otherwise the resolved torrent default or the automatic category rule.
 fn effective_link_folder(
     cand: &LinkCandidate,
     settings: &Settings,
@@ -5577,14 +5980,34 @@ fn collect_selected(
 }
 
 fn validate_settings_form(state: &mut SettingsState) -> Result<(), String> {
+    state.error_category = None;
+    validate_settings_form_inner(state).map_err(|(category, message)| {
+        state.error_category = category;
+        message
+    })
+}
+
+fn validate_settings_form_inner(state: &mut SettingsState) -> Result<(), (Option<usize>, String)> {
     let root = state.form.default_save_dir.trim().to_string();
     if root.is_empty() {
-        return Err("Downloads root folder cannot be empty.".into());
+        return Err((None, "Downloads root folder cannot be empty.".into()));
     }
     if !Path::new(&root).is_absolute() {
-        return Err("Downloads root folder must be an absolute path (use Browse…).".into());
+        return Err((
+            None,
+            "Downloads root folder must be an absolute path (use Browse…).".into(),
+        ));
     }
     state.form.default_save_dir = root;
+    let torrent_dir = state.form.default_torrent_dir.trim().to_string();
+    if !torrent_dir.is_empty() && !Path::new(&torrent_dir).is_absolute() {
+        return Err((
+            None,
+            "Default torrent folder must be a full folder path (use Browse…) or empty to follow the downloads root."
+                .into(),
+        ));
+    }
+    state.form.default_torrent_dir = torrent_dir;
     let mut categories = Vec::with_capacity(state.form.categories.len());
     let mut seen: HashMap<String, String> = HashMap::new();
     let mut seen_folders: HashMap<String, String> = HashMap::new();
@@ -5596,21 +6019,27 @@ fn validate_settings_form(state: &mut SettingsState) -> Result<(), String> {
         }
         category.name = category.name.trim().to_string();
         if category.name.is_empty() {
-            return Err("Every category needs a name.".into());
+            return Err((Some(index), "Every category needs a name.".into()));
         }
         category.folder = sanitize_folder_name(&category.folder).ok_or_else(|| {
-            format!(
-                "Category “{}” has an invalid folder name. Use a simple folder name without slashes, dots, or reserved names.",
-                category.name
+            (
+                Some(index),
+                format!(
+                    "Category “{}” has an invalid folder name. Use a simple folder name without slashes, dots, or reserved names.",
+                    category.name
+                ),
             )
         })?;
         // Windows paths are case-insensitive, so “Video” and “video” would quietly merge.
         if category.enabled {
             let key = category.folder.to_lowercase();
             if let Some(previous) = seen_folders.insert(key, category.name.clone()) {
-                return Err(format!(
-                    "Folder “{}” is used by both “{previous}” and “{}”. Give each enabled category its own folder.",
-                    category.folder, category.name
+                return Err((
+                    Some(index),
+                    format!(
+                        "Folder “{}” is used by both “{previous}” and “{}”. Give each enabled category its own folder.",
+                        category.folder, category.name
+                    ),
                 ));
             }
         }
@@ -5627,9 +6056,12 @@ fn validate_settings_form(state: &mut SettingsState) -> Result<(), String> {
             .filter(|token| !token.is_empty())
         {
             if normalize_extension(token).is_none() {
-                return Err(format!(
-                    "“{token}” in category “{}” is not a valid extension.",
-                    category.name
+                return Err((
+                    Some(index),
+                    format!(
+                        "“{token}” in category “{}” is not a valid extension.",
+                        category.name
+                    ),
                 ));
             }
         }
@@ -5637,9 +6069,12 @@ fn validate_settings_form(state: &mut SettingsState) -> Result<(), String> {
         if category.enabled {
             for ext in &category.extensions {
                 if let Some(previous) = seen.insert(ext.clone(), category.name.clone()) {
-                    return Err(format!(
-                        "Extension “.{ext}” is listed in both “{previous}” and “{}”. Keep each extension in one enabled category.",
-                        category.name
+                    return Err((
+                        Some(index),
+                        format!(
+                            "Extension “.{ext}” is listed in both “{previous}” and “{}”. Keep each extension in one enabled category.",
+                            category.name
+                        ),
                     ));
                 }
             }
@@ -5790,6 +6225,15 @@ mod tests {
         other.folder = "video".to_string();
         let err = validate_settings_form(&mut state).unwrap_err();
         assert!(err.contains("Video") && err.contains("Other"), "{err}");
+    }
+
+    #[test]
+    fn relative_custom_torrent_folder_is_rejected() {
+        let mut state = settings_state();
+        state.form.default_torrent_dir = "relative\\Torrents".to_string();
+        let err = validate_settings_form(&mut state).unwrap_err();
+        assert!(err.contains("Default torrent folder"), "{err}");
+        assert_eq!(state.error_category, None);
     }
 
     #[test]

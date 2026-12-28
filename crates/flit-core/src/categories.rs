@@ -1,7 +1,7 @@
 //! Download folder categories and destination resolution.
 //!
 //! Normal HTTP downloads can be sorted into category folders by file extension. Torrents always
-//! default to `<root>\Torrents` and are never sorted by file type. Any download can override its
+//! default to the configured torrent folder (or `<root>\Torrents`) and are never sorted by file type. Any download can override its
 //! folder with an explicit path.
 
 use std::path::PathBuf;
@@ -182,7 +182,7 @@ fn file_extension(filename: &str) -> Option<String> {
 /// Decide where a download should be saved.
 ///
 /// - `override_dir`: explicit folder chosen by the user; wins over all rules.
-/// - Torrents always default to `<root>\Torrents` and are never sorted by category.
+/// - Torrents default to the configured torrent folder and are never sorted by category.
 /// - HTTP(S): with `auto_organize` on, the first enabled category whose extension list matches wins;
 ///   unmatched files fall to the enabled `other` category's folder or, if absent/disabled, the root.
 /// - With `auto_organize` off, HTTP(S) files go directly into the root folder.
@@ -204,7 +204,7 @@ pub fn resolve_download_folder(
 
     if kind == DownloadKind::Torrent {
         return ResolvedFolder {
-            directory: root.join("Torrents"),
+            directory: settings.resolved_torrent_dir(),
             category_id: Some("torrents".to_string()),
             category_name: Some("Torrents".to_string()),
         };
@@ -260,15 +260,19 @@ pub fn resolve_download_folder(
     }
 }
 
-/// Root + default folder candidates that should exist for these settings (root, Torrents, and
-/// enabled category folders when auto-organize is on).
+/// Root + default folder candidates that should exist for these settings (root, resolved torrent
+/// folder, and enabled category folders when auto-organize is on).
 pub fn folders_to_create(settings: &Settings) -> Vec<PathBuf> {
     let root_text = settings.default_save_dir.trim();
     if root_text.is_empty() {
         return Vec::new();
     }
     let root = PathBuf::from(root_text);
-    let mut dirs = vec![root.clone(), root.join("Torrents")];
+    let torrent_dir = settings.resolved_torrent_dir();
+    let mut dirs = vec![root.clone()];
+    if !dirs.contains(&torrent_dir) {
+        dirs.push(torrent_dir);
+    }
     if settings.auto_organize {
         for category in settings.categories.iter().filter(|c| c.enabled) {
             if let Some(folder) = sanitize_folder_name(&category.folder) {
@@ -385,6 +389,12 @@ mod tests {
             resolve_download_folder(&s, DownloadKind::Torrent, "linux.iso", None).directory,
             root.join("Torrents")
         );
+        s.default_torrent_dir = "E:\\Media\\Torrents".to_string();
+        assert_eq!(
+            resolve_download_folder(&s, DownloadKind::Torrent, "linux.iso", None).directory,
+            PathBuf::from("E:\\Media\\Torrents")
+        );
+        assert!(folders_to_create(&s).contains(&PathBuf::from("E:\\Media\\Torrents")));
     }
 
     #[test]

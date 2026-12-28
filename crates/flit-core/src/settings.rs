@@ -24,13 +24,15 @@ impl ThemePreference {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Root folder for downloads (category folders are created inside it).
     pub default_save_dir: String,
-    /// Sort normal HTTP(S) downloads into category folders by extension. Torrents always default
-    /// to `<root>\Torrents` and are not sorted by category.
+    /// Optional separate default folder for torrents. Empty follows `<root>\Torrents`.
+    pub default_torrent_dir: String,
+    /// Sort normal HTTP(S) downloads into category folders by extension. Torrents are not sorted
+    /// by category and use `default_torrent_dir` (or `<root>\Torrents` when empty).
     pub auto_organize: bool,
     /// Category folder rules for normal downloads.
     #[serde(default = "default_categories")]
@@ -60,6 +62,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             default_save_dir: default_download_dir().to_string_lossy().to_string(),
+            default_torrent_dir: String::new(),
             auto_organize: true,
             categories: default_categories(),
             default_connections: 8,
@@ -198,6 +201,23 @@ impl Settings {
     pub fn save_dir_path(&self) -> PathBuf {
         PathBuf::from(&self.default_save_dir)
     }
+
+    /// Resolved default folder for new torrents: the separate setting when set to an absolute
+    /// path, otherwise `<downloads root>\Torrents`.
+    pub fn resolved_torrent_dir(&self) -> PathBuf {
+        let custom = self.default_torrent_dir.trim();
+        let custom_path = PathBuf::from(custom);
+        if !custom.is_empty() && custom_path.is_absolute() {
+            return custom_path;
+        }
+        let root_text = self.default_save_dir.trim();
+        let root = if root_text.is_empty() {
+            default_download_dir()
+        } else {
+            PathBuf::from(root_text)
+        };
+        root.join("Torrents")
+    }
 }
 
 fn backup_config_file(path: &std::path::Path, backup: &std::path::Path) -> bool {
@@ -294,6 +314,30 @@ mod tests {
         assert_eq!(loaded.categories, original.categories);
         assert_eq!(loaded.default_connections, original.default_connections);
         assert!(loaded.check_for_updates);
+    }
+
+    #[test]
+    fn torrent_dir_follows_root_unless_a_custom_absolute_dir_is_set() {
+        let mut settings = Settings {
+            default_save_dir: "D:\\Downloads".to_string(),
+            ..Settings::default()
+        };
+        assert_eq!(
+            settings.resolved_torrent_dir(),
+            PathBuf::from("D:\\Downloads\\Torrents")
+        );
+
+        settings.default_torrent_dir = "E:\\Media\\Torrents".to_string();
+        assert_eq!(
+            settings.resolved_torrent_dir(),
+            PathBuf::from("E:\\Media\\Torrents")
+        );
+
+        settings.default_torrent_dir = "relative\\Torrents".to_string();
+        assert_eq!(
+            settings.resolved_torrent_dir(),
+            PathBuf::from("D:\\Downloads\\Torrents")
+        );
     }
 
     #[test]

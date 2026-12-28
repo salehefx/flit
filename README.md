@@ -142,14 +142,15 @@ startup entry for the user running the installer (`HKCU\...\Run`).
 
 ### Settings and dialogs
 
-Settings uses a left navigation list (**Downloads**, **Torrents**, **Appearance & startup**,
-**Browser integration**, **Updates**) with the selected section shown on the right and
-**Save settings** / **Close** always visible at the bottom. **Downloads** combines the download
-location, category-folder editor (sorting rules), connections per download, and global speed
-limit in separate cards. The Torrents tab notes that torrents default to the Torrents folder
-rather than category sorting. Dialogs and windows clamp their sizes to the current Flit viewport;
-the larger forms (Add Links, Add Torrent, Download details, Scheduler, Settings, and updates)
-scroll internally while compact confirmations use wrapped text and bounded widths.
+Settings uses a searchable left navigation list (**Downloads**, **Torrents**, **General**,
+**Browser integration**, **Updates & About**) with the selected section shown on the right.
+**Downloads** combines destination, the category-folder editor, connections per download, and
+the global speed limit in separate cards; **Torrents** covers the default torrent folder, seeding,
+and DHT (applied on next launch). Save is enabled only when settings changed, **Cancel** reverts
+edits, and closing with unsaved changes asks whether to discard them. Dialogs and windows clamp
+their sizes to the current Flit viewport; the larger forms (Add Links, Add Torrent, Download
+details, Scheduler, Settings, and updates) scroll internally while compact confirmations use
+wrapped text and bounded widths.
 
 ### Portable folder
 

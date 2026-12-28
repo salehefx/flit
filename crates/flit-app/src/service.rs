@@ -232,6 +232,7 @@ pub struct UiSnapshot {
     pub focus_request_id: u64,
     pub torrent_init_error: Option<String>,
     pub open_error_dialog: Option<OpenErrorDialog>,
+    pub settings_save_ack: u64,
 }
 
 impl UiSnapshot {
@@ -516,6 +517,7 @@ struct AppService {
     recent_ipc_requests: VecDeque<String>,
     next_dialog_id: u64,
     open_error_dialog: Option<OpenErrorDialog>,
+    settings_save_ack: u64,
 }
 
 impl AppService {
@@ -591,6 +593,7 @@ impl AppService {
             recent_ipc_requests: VecDeque::new(),
             next_dialog_id: 0,
             open_error_dialog: None,
+            settings_save_ack: 0,
         };
 
         // Make sure every known queue has a runtime state entry.
@@ -739,6 +742,7 @@ impl AppService {
             focus_request_id: self.focus_request_id,
             torrent_init_error: self.torrent_init_error.clone(),
             open_error_dialog: self.open_error_dialog.clone(),
+            settings_save_ack: self.settings_save_ack,
         };
         *self.snapshot.lock().unwrap() = Arc::new(snapshot);
     }
@@ -1370,10 +1374,10 @@ impl AppService {
                 None => None,
             };
             let (save_dir, auto_organize) = if kind == DownloadKind::Torrent {
-                // Torrents always default to <root>\Torrents; they are never sorted by file type.
+                // Torrents use the configured default torrent folder and are never sorted by type.
                 let dir = override_dir.unwrap_or_else(|| {
-                    PathBuf::from(&root)
-                        .join("Torrents")
+                    self.settings
+                        .resolved_torrent_dir()
                         .to_string_lossy()
                         .to_string()
                 });
@@ -2680,8 +2684,9 @@ impl AppService {
                 }
                 dir
             }
-            None => PathBuf::from(&self.settings.default_save_dir)
-                .join("Torrents")
+            None => self
+                .settings
+                .resolved_torrent_dir()
                 .to_string_lossy()
                 .to_string(),
         };
@@ -2778,8 +2783,8 @@ impl AppService {
         let events_tx = self.events_tx.clone();
         let output_dir = output_dir.trim().to_string();
         let output_dir = if output_dir.is_empty() {
-            PathBuf::from(&self.settings.default_save_dir)
-                .join("Torrents")
+            self.settings
+                .resolved_torrent_dir()
                 .to_string_lossy()
                 .to_string()
         } else {
@@ -3886,7 +3891,7 @@ impl AppService {
         let _ = rec_snapshot;
     }
 
-    fn save_settings(&mut self, mut new_settings: Settings) {
+    fn save_settings(&mut self, mut new_settings: Settings) -> bool {
         let old = self.settings.clone();
         new_settings.default_save_dir = new_settings.default_save_dir.trim().to_string();
         if new_settings.default_save_dir.is_empty() {
@@ -3914,14 +3919,15 @@ impl AppService {
         self.settings = new_settings;
         if let Err(e) = self.settings.save(&paths::config_path()) {
             self.set_notice(format!("Could not save settings: {e}"), true);
-            return;
+            return false;
         }
+        self.settings_save_ack = self.settings_save_ack.wrapping_add(1);
         if let Err(e) = ensure_settings_folders(&self.settings) {
             self.set_notice(
                 format!("Settings saved, but a download folder could not be created: {e}"),
                 true,
             );
-            return;
+            return true;
         }
         if self.status_notice.is_none()
             || self
@@ -3932,6 +3938,7 @@ impl AppService {
         {
             self.set_notice("Settings saved.", false);
         }
+        true
     }
 
     fn handle_ipc(&mut self, request: IpcRequest) -> IpcResponse {

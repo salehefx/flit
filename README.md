@@ -1,79 +1,66 @@
-# Flit
+<p align="center">
+  <img src="assets/logo/icon-256.png" width="128" alt="Flit logo">
+</p>
 
-A light, fast, reliable download and torrent manager for Windows 10/11, written in Rust.
+<h1 align="center">Flit</h1>
 
-Flit is a desktop download manager with an IDM-style workflow and a modern Windows 11 look:
+<p align="center">
+  <strong>Fast, resumable downloads and BitTorrent management for Windows</strong><br>
+  Segmented HTTP/HTTPS downloads, queues and scheduling, category folders,<br>
+  per-file torrent controls, and Chrome/Brave integration — in a lightweight Rust desktop app.
+</p>
 
-- Segmented, resumable HTTP/HTTPS downloads with crash-safe resume state
-- Global and per-download speed controls, retries, queue concurrency
-- Queues plus a scheduler that starts/stops queues on a weekly or one-time schedule
-- Tray-first operation: closing the window hides Flit to the notification area
-- BitTorrent support through an embedded `librqbit` engine (magnets and `.torrent` files)
-- **Add Links** picker for “Copy all links” → paste → tick episodes/files → download
-- Chrome/Brave extension for automatic browser download capture, right-click handoff, and
-  collecting all links on a page
+<p align="center">
+  <a href="https://github.com/salehefx/flit/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/salehefx/flit?style=flat-square&label=Latest%20release&color=2563EB"></a>
+  <a href="https://github.com/salehefx/flit/releases"><img alt="Total downloads" src="https://img.shields.io/github/downloads/salehefx/flit/total?style=flat-square&color=2563EB"></a>
+  <a href="LICENSE"><img alt="License: GPL-3.0" src="https://img.shields.io/github/license/salehefx/flit?style=flat-square&color=2563EB"></a>
+  <img alt="Platform: Windows 10/11 x64" src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-2563EB?style=flat-square">
+  <img alt="Built with Rust" src="https://img.shields.io/badge/Built%20with-Rust-2563EB?style=flat-square">
+</p>
 
-## Status
+<p align="center">
+  <a href="https://github.com/salehefx/flit/releases/latest"><strong>Download for Windows</strong></a> ·
+  <a href="#installation">Installation</a> ·
+  <a href="#using-flit">User guide</a> ·
+  <a href="#building">Build from source</a> ·
+  <a href="#license">License</a>
+</p>
 
-v0.1 — usable personal-use build. See [Limitations](#limitations) below.
+---
 
-## Building
+## Highlights
 
-Requirements:
+| Area | What Flit does |
+|---|---|
+| **Downloads** | Segmented, resumable HTTP/HTTPS downloads with crash-safe checkpoints and safe overwrite handling |
+| **Torrents** | Magnet/`.torrent` support with per-file selection, per-file progress, seeding controls, and a configurable default torrent folder |
+| **Queues & scheduling** | Multiple queues with concurrency limits, retries, one-time/weekly schedules, and optional post-completion actions |
+| **Organization** | Automatic category folders for normal downloads, custom destinations per download, and a separate default torrent folder |
+| **Browser integration** | Chrome/Brave/Chromium/Edge extension for automatic capture, right-click handoff, and collecting all links from a page |
+| **Tray-first workflow** | Close the window to the tray while downloads continue; pause/resume all from the app or tray |
+| **Updates** | Checksum-verified in-app updates for installed copies |
 
-- Windows 10/11 x64
-- Rust MSVC toolchain (`rustup default stable-x86_64-pc-windows-msvc`)
-- Visual Studio Build Tools with **Desktop development with C++** and a Windows SDK
-- Git (only for development)
+## Quick start
 
-```powershell
-# Debug build (console window stays attached in debug builds; useful for logs)
-cargo build --workspace
+1. Download the installer from the [latest release](https://github.com/salehefx/flit/releases/latest).
+2. Run `Flit-Setup-<version>.exe` and choose **Install for me only** or **Install for all users**. Pick the download folder during setup (defaults to your Downloads folder, or the shared Public Downloads folder for all-users installs).
+3. In Chrome/Brave/Edge, load the unpacked extension from the installed `extension` folder once (see [Browser integration](#browser-integration-chrome--brave)).
+4. Add a link with **+ Add URL**, a batch with **Add Links**, or a magnet/`.torrent` with **Add Torrent**.
 
-# Run Flit
-cargo run -p flit-app
+> **Status:** current releases are usable Windows desktop builds under active development. See [Limitations](#limitations).
 
-# Run all tests
-cargo test --workspace
+## Contents
 
-# Formatting / lint checks
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-```
-
-A release build is produced with:
-
-```powershell
-cargo build --release -p flit-app -p flit-host
-```
-
-Release binaries (v0.1.2 and newer) link the MSVC C runtime statically via `.cargo/config.toml`, so
-they do **not** require the Microsoft Visual C++ 2015–2022 Redistributable on end-user PCs. Earlier
-v0.1.x releases were built against the dynamic runtime and need that redistributable installed.
-
-`flit.exe` and `flit-host.exe` must live in the same folder (Cargo puts both in
-`target\release` or `target\debug`).
-
-### Packaging (portable folder + installer)
-
-Inno Setup is required for the installer (Inno Setup 6.3 or newer; `ISCC.exe` is located
-automatically).
-
-```powershell
-# Portable folder under dist\Flit
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
-
-# Portable folder + installer under dist\installer\Flit-Setup-0.1.6.exe
-# Also creates dist\Flit-0.1.6-portable.zip and dist\SHA256SUMS.txt
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-installer.ps1
-```
-
-`dist\SHA256SUMS.txt` is required for in-app updates and must be uploaded with the installer and
-portable zip on each GitHub release.
-
-The icon assets under `assets\logo` (SVG source, PNG sizes and multi-resolution `flit.ico`) are
-generated from `scripts\make-icons.ps1`; the same artwork is used for the exe resources, window
-icon, tray icon, installer and browser extension icons.
+- [Installation](#installation)
+- [Using Flit](#using-flit)
+- [Download folders and categories](#download-folders-and-categories)
+- [Torrents](#torrents)
+- [Browser integration](#browser-integration-chrome--brave)
+- [Data locations](#data-locations)
+- [Building](#building)
+- [Development layout](#development-layout)
+- [Limitations](#limitations)
+- [License](#license)
 
 ## Installation
 
@@ -180,7 +167,7 @@ do not install updates automatically; use the release page to download the new p
 ### Adding downloads
 
 - **+ Add URL** — one HTTP/HTTPS/magnet link. **Save to** defaults to *Automatic by category*
-  and shows the resolved folder (for a magnet, the `Torrents` folder). Choose *Specific folder* to
+  and shows the resolved folder (for a magnet, the configured default torrent folder). Choose *Specific folder* to
   browse to a different destination for that download. Choose a queue, then *Download Now* or
   *Download Later*.
 - **Add Links** — opens a picker that reads the clipboard once. Paste a list of links (for
@@ -193,8 +180,9 @@ do not install updates automatically; use the release page to download the new p
   *Select none*. There is no background clipboard watcher.
 - **Add Torrent** — paste a magnet link, a `.torrent` URL, or a local `.torrent` path (or drop a
   `.torrent` file onto the window), click **Fetch File List**, tick files, then download. Save
-  location defaults to `<downloads root>\Torrents`; use **Browse…** for a different folder or
-  **Default Torrents** to reset.
+  location defaults to the configured torrent folder (Settings → Torrents; follows
+  `<downloads root>\Torrents` unless a separate folder is set); use **Browse…** for a different
+  folder for this torrent or **Default Torrents** to reset to the setting.
 - Command line / shortcuts: `flit.exe <URL|magnet|file.torrent>` hands the link to the running
   instance (or starts Flit), and `flit.exe --tray` starts hidden in the notification area.
 - **Specific folder fields** in every add dialog require a full folder path; use **Browse…** or
@@ -278,8 +266,8 @@ downloads). Right side: **Schedule** and **Files in queue**.
 
 ### Download folders and categories
 
-Settings → **Downloads root folder** has a **Browse…** button and a checkbox to sort normal
-downloads into category folders by file type. Default categories and folders:
+Settings → **Downloads → Normal downloads folder** has a **Browse…** button and a switch to sort
+normal downloads into category folders by file type. Default categories and folders:
 
 | Category | Folder | Extensions |
 |---|---|---|
@@ -297,7 +285,8 @@ downloads into category folders by file type. Default categories and folders:
   (case-insensitive on Windows). “Other” is a read-only catch-all and has no extension list.
 - Unmatched files go to the enabled `Other` folder, or directly to the downloads root if `Other`
   is disabled/removed.
-- **Torrents are never sorted by type:** they always default to `<downloads root>\Torrents`.
+- **Torrents are never sorted by type:** they use the default torrent folder from
+  Settings → Torrents, which follows `<downloads root>\Torrents` unless a separate folder is set.
 - Classification happens using the final filename (resolved from the server/torrent metadata)
   before the file is created, so files land in the correct folder from the start.
 - Changing category settings affects new downloads only; existing files are not moved.
@@ -307,8 +296,10 @@ downloads into category folders by file type. Default categories and folders:
 
 ### Torrents
 
-- Magnet links and `.torrent` files are downloaded with an embedded `librqbit` engine. Torrents
-  default to the `Torrents` folder under the downloads root.
+- Magnet links and `.torrent` files are downloaded with an embedded `librqbit` engine. New
+  torrents use the default torrent folder from Settings → Torrents, which follows
+  `<downloads root>\Torrents` unless a separate folder is configured. Individual torrents can
+  still override the folder in the Add Torrent dialog.
 - **Stop seeding when complete** is the default. In Settings you can enable seeding with a share
   ratio limit and/or a time limit. A completed torrent frees its queue slot; seeding (if enabled)
   continues independently, and a scheduled shutdown/sleep/exit will stop seeding.
@@ -361,8 +352,9 @@ What the extension does:
 - **Send page links to Flit** from the page context menu or popup: collects links on the page
   and opens Flit's **Add Links** picker filled in with those links.
 - Unsupported downloads (`blob:`, `data:`, DRM-protected streams, etc.) stay in the browser.
-- Cookies and Referer are passed transiently so login-protected links can be captured. They are
-  never written to logs or the database.
+- Cookies and Referer are passed transiently so login-protected links can be captured. Cookies
+  collected from a page are only sent back to URLs on that same origin. They are never written to
+  logs or the database.
 
 If you prefer not to use the extension, copying links into **Add Links** from the clipboard works
 without it.
@@ -378,7 +370,7 @@ without it.
 | Local IPC token | `%LOCALAPPDATA%\Flit\ipc.token` (regenerated each run) |
 | Default downloads root | Per-user default `%USERPROFILE%\Downloads\Flit`; all-users default `C:\Users\Public\Downloads\Flit` (both chosen on the installer's download-folder page; editable with Browse in Settings / add dialogs) |
 | Category folders | `<root>\Video`, `Music`, `Compressed`, `Images`, `Documents`, `Programs`, `Other` |
-| Torrents folder | `<root>\Torrents` (always the default for torrents) |
+| Default torrent folder | `<root>\Torrents` by default, or the separate folder configured in Settings → Torrents |
 
 Settings changed in the UI are saved to `config.toml`. If `config.toml` cannot be read, is not
 valid UTF-8, or cannot be parsed, Flit backs up the original to `config.toml.bak` where possible,
@@ -390,6 +382,64 @@ any other program using the database and try again (or back up `flit.db` before 
 Folder moves are recorded in a pending-move journal and reconciled on the next start if Flit
 exits or the database write fails mid-move. Proxy authentication, per-site logins and full browser
 profiles are not implemented in v0.1.
+
+## Building
+
+Requirements:
+
+- Windows 10/11 x64
+- Rust MSVC toolchain (`rustup default stable-x86_64-pc-windows-msvc`)
+- Visual Studio Build Tools with **Desktop development with C++** and a Windows SDK
+- Git (only for development)
+
+```powershell
+# Debug build (console window stays attached in debug builds; useful for logs)
+cargo build --workspace
+
+# Run Flit
+cargo run -p flit-app
+
+# Run all tests
+cargo test --workspace
+
+# Formatting / lint checks
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+A release build is produced with:
+
+```powershell
+cargo build --release -p flit-app -p flit-host
+```
+
+Release binaries (v0.1.2 and newer) link the MSVC C runtime statically via `.cargo/config.toml`, so
+they do **not** require the Microsoft Visual C++ 2015–2022 Redistributable on end-user PCs. Earlier
+v0.1.x releases were built against the dynamic runtime and need that redistributable installed.
+
+`flit.exe` and `flit-host.exe` must live in the same folder (Cargo puts both in
+`target\release` or `target\debug`).
+
+### Packaging (portable folder + installer)
+
+Inno Setup is required for the installer (Inno Setup 6.3 or newer; `ISCC.exe` is located
+automatically).
+
+```powershell
+# Portable folder under dist\Flit
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
+
+# Portable folder + installer under dist\installer\Flit-Setup-0.1.6.exe
+# Also creates dist\Flit-0.1.6-portable.zip and dist\SHA256SUMS.txt
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-installer.ps1
+```
+
+`dist\SHA256SUMS.txt` is required for in-app updates and must be uploaded with the installer and
+portable zip on each GitHub release.
+
+The icon assets under `assets\logo` (SVG source, PNG sizes and multi-resolution `flit.ico`) are
+generated from `scripts\make-icons.ps1`; the same artwork is used for the exe resources, window
+icon, tray icon, installer and browser extension icons.
 
 ## Development layout
 
